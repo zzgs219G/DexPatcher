@@ -27,7 +27,7 @@ jian_box、Dex2C、artifact-pipeline。
 > （同 type 必须连续 / map offset 递增 / 段间零填充），产物会被 ART 拒收，
 > 仓库内已无调用。**当前实际生效的写入路径是 `PoolInjector`**（池注入 + 全段重排）。
 > 审核结论与「增量写入的完整设计方案（L0–L4 分级）」见
-> [架构文档.md](架构文档.md) 第二、三章。
+> [架构文档.md](docs/架构文档.md) 第二、三章。
 
 ```
 1. 原文件 0 .. 原大小   → 原样拷贝（一个字节不动）
@@ -95,8 +95,9 @@ implementation("com.zzgs219:dexpatcher:<VERSION>")
 
 | 文档 | 内容 |
 |---|---|
-| [流程文档.md](流程文档.md) | 项目树状结构、构建/测试/发布流程、改动记录 |
-| [架构文档.md](架构文档.md) | 分层架构 + **现有增量写法审核（P0/P1 缺陷清单）** + 完整设计方案（L0–L4 分级） |
+| [AGENTS.md](AGENTS.md) | **给 AI/维护者的铁律**（改代码前先读）：验证、ART 约束、发布纪律 |
+| [流程文档.md](docs/流程文档.md) | 项目树状结构、构建/测试/发布流程、改动记录 |
+| [架构文档.md](docs/架构文档.md) | 分层架构 + **现有增量写法审核（P0/P1 缺陷清单）** + 完整设计方案（L0–L4 分级） |
 | [docs/发布流程.md](docs/发布流程.md) | 制品坐标、发布入口、发布后验证、下游接入、常见问题 |
 
 ## 测试
@@ -116,7 +117,7 @@ implementation("com.zzgs219:dexpatcher:<VERSION>")
   样本不在仓库里时用 `assumeTrue` 跳过。
 
 `./gradlew test` 实测：`tests=29 skipped=13 failures=0` —— 跳过的是那 9 个旧类里
-缺样本的 13 条，新加的 15 条全跑。详见 [架构文档.md](架构文档.md) §2.4。
+缺样本的 13 条，新加的 15 条全跑。详见 [架构文档.md](docs/架构文档.md) §2.4。
 
 ⚠️ 另有 6 个测试仍留在 jian_box（依赖 `apk.ApkRepackager` / `axml.AxmlManifest` /
 `apk.ApkInjectPipeline`，这些没搬过来）。
