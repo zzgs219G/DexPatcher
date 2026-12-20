@@ -74,6 +74,30 @@ internal object SynthDex {
         )
     )
 
+    /**
+     * 带**两个 `return-void`** 的方法（无 debug_info）—— 测 `insertBeforeReturn`：
+     * 「每个 return 前都插」而不是只插最后一个。
+     *
+     * `run` 里：`if-eqz p0, :ret1` → `return-void`  → `:ret1` → `return-void`
+     * （用 10t = goto/16 的 if-eqz 不好构造，直接用两条 return-void 相邻 —— 
+     *  目的只是让指令流里出现 **2 个** return-void。）
+     */
+    fun hostTwoReturns(registers: Int = 4): ByteArray = build(
+        listOf(
+            method("Lt/Host;", "helper"),
+            method(
+                "Lt/Host;", "run", registers = registers,
+                insns = listOf(
+                    ImmutableInstruction10x(Opcode.NOP),   // 占位（让第 1 条不是 return）
+                    ImmutableInstruction10x(Opcode.RETURN_VOID),
+                    ImmutableInstruction10x(Opcode.NOP),
+                    ImmutableInstruction10x(Opcode.RETURN_VOID),
+                ),
+                debug = null,
+            ),
+        )
+    )
+
     /** 只含 `helper()` 的极简 dex（没有可注入的目标方法，测「方法不存在」的分支）。 */
     fun hostOnlyHelper(): ByteArray = build(listOf(method("Lt/Host;", "helper")))
 

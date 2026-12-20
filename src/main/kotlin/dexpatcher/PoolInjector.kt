@@ -189,6 +189,30 @@ internal object PoolInjector {
          * （历史上 3rc 的字序就写反过，见 `InstructionEncoder` 文件头）。
          */
         val methodIdxWords: List<Int>,
+
+        /**
+         * 在每个 `return-void` **之前**插入的指令字（16 位为单位）。
+         *
+         * 用途：artifact-pipeline 的**第③层兜底**（`inject-direct-load.py`）——
+         * 「在 onCreate 的每条 return 前调 LoaderInit.load(Context)」。
+         * 它必须插在**每个** return 前而不是只插最后一个：Compose 的 onCreate
+         * 有多条返回路径，只插最后一处 → 走另一条路径时那层等于不存在。
+         *
+         * ⚠️ 非 null 时 **`registers_size` 会自动 +1**（新增一个局部寄存器存 this），
+         * 并把**原指令**里所有 `>= registers_size - ins_size` 的寄存器号 +1
+         * （见 [RegisterRenumber]：dex 里参数寄存器是绝对编号，+1 后整体平移）。
+         * 所以**调用方写的 [newInsns] 与 [insertBeforeReturn] 必须按「+1 之后」的
+         * 寄存器编号**写；原指令的编号由本类自己平移。
+         *
+         * ⚠️ 带 `debug_info` 的方法会拒绝（`Failed`）—— debug_info 的 addr 是
+         * 指令序号，多点插入要**分段**平移，本实现不做。artifact-pipeline 的
+         * dex 是 `--no-debug-info` 解的（实测无 0x2003 段），不受影响。
+         */
+        val insertBeforeReturn: ShortArray? = null,
+        /** [insertBeforeReturn] 里哪个字是 method_idx（要回填）；-1 表示没有 */
+        val beforeReturnMethodIdxWord: Int = -1,
+        /** 该 method_idx 对应 [refs] 里的第几个 */
+        val beforeReturnMethodRef: Int = 0,
     )
 
     /** 一次注入里需要登记的**全部**方法引用（`methodIdxWords[i]` 对应 `refs[i]`）。 */
@@ -202,11 +226,33 @@ internal object PoolInjector {
         if (refs.isEmpty()) {
             return Result.Failed("没有要登记的方法引用")
         }
-        if (insnPatch != null && insnPatch.methodIdxWords.size != refs.size) {
-            return Result.Failed(
-                "methodIdxWords(${insnPatch.methodIdxWords.size} 个) 与 refs(${refs.size} 个) 不一一对应，" +
-                    "回填会把下标写错位置"
-            )
+        if (insnPatch != null) {
+            // insertBeforeReturn 模式：newInsns 为空、methodIdxWords 为空，
+            // 唯一的 method_idx 在 beforeReturn* 里 —— 按那条判，别要求等长。
+            val useBeforeReturn = insnPatch.insertBeforeReturn != null
+            if (useBeforeReturn) {
+                if (insnPatch.newInsns.isNotEmpty() || insnPatch.methodIdxWords.isNotEmpty()) {
+                    return Result.Failed("insertBeforeReturn 与 newInsns/methodIdxWords 互斥")
+                }
+                if (insnPatch.beforeReturnMethodIdxWord < 0 ||
+                    insnPatch.beforeReturnMethodIdxWord >= insnPatch.insertBeforeReturn!!.size
+                ) {
+                    return Result.Failed(
+                        "beforeReturnMethodIdxWord=${insnPatch.beforeReturnMethodIdxWord} 越界" +
+                            "（insertBeforeReturn 长度 ${insnPatch.insertBeforeReturn.size}）"
+                    )
+                }
+                if (insnPatch.beforeReturnMethodRef !in refs.indices) {
+                    return Result.Failed(
+                        "beforeReturnMethodRef=${insnPatch.beforeReturnMethodRef} 越界（refs=${refs.size}）"
+                    )
+                }
+            } else if (insnPatch.methodIdxWords.size != refs.size) {
+                return Result.Failed(
+                    "methodIdxWords(${insnPatch.methodIdxWords.size} 个) 与 refs(${refs.size} 个) 不一一对应，" +
+                        "回填会把下标写错位置"
+                )
+            }
         }
         return addMethodRefsImpl(dexBytes, refs, insnPatch, onStage)
     }
@@ -970,6 +1016,88 @@ internal object PoolInjector {
                 // 指令区：目标方法在最前面插入新指令，原指令接在后面
                 val isPatchTarget = (co == patchCodeOff)
                 val prefix = if (isPatchTarget) insnPatch!!.newInsns else null
+
+                // ── 「在每个 return-void 前插入」模式（第③层兜底用）──
+                //
+                // 与 prefix 互斥（产物语义不同）。它要改 registers_size（+1）并把
+                // 原指令里所有参数区寄存器号 +1 —— 见 RegisterRenumber 的 KDoc。
+                val beforeRet = if (isPatchTarget) insnPatch!!.insertBeforeReturn else null
+                if (beforeRet != null) {
+                    // ⚠️ 带 debug_info 的方法拒绝：debug_info 的 addr 是**指令序号**，
+                    // 多点插入要按插入点分段平移（不是单一 delta）。本实现不做。
+                    // artifact-pipeline 的 dex 是 --no-debug-info 解的（实测无该段），
+                    // 所以这条拒绝不会误伤真实流水线；但手工给带 debug 的 dex 用会失败。
+                    if (oldDbg != 0) {
+                        return Result.Failed(
+                            "insertBeforeReturn 不支持带 debug_info 的方法" +
+                                "（debug_info@$oldDbg）：多点插入需分段平移指令序号"
+                        )
+                    }
+                    if (prefix != null && prefix.isNotEmpty()) {
+                        return Result.Failed("newInsns 与 insertBeforeReturn 不能同时给")
+                    }
+                    val oldRegs = src.u16(co + DexFormat.CI_REGISTERS_SIZE)
+                    val insSize = src.u16(co + DexFormat.CI_INS_SIZE)
+                    val threshold = oldRegs - insSize   // 参数区起点
+                    val newRegs = oldRegs + 1
+                    // 原指令复制一份，做寄存器重编号
+                    val oldInsns = ShortArray(insnsSize) { i ->
+                        val o = co + DexFormat.CI_INSNS + i * 2
+                        ((dexBytes[o].toInt() and 0xFF) or
+                            ((dexBytes[o + 1].toInt() and 0xFF) shl 8)).toShort()
+                    }
+                    val renumberErr = RegisterRenumber.shift(
+                        oldInsns, 0, oldInsns.size, threshold, oldRegs - 1,
+                        DexOpcodes.forBytes(dexBytes),
+                    )
+                    if (renumberErr != null) return Result.Failed("寄存器重编号失败：$renumberErr")
+
+                    // 在每条 return-void 前插入 beforeRet（回填 its method_idx）
+                    val ret = 0x0e   // return-void
+                    val built = ArrayList<Short>(oldInsns.size + beforeRet.size * 2)
+                    for (ins in oldInsns) {
+                        if ((ins.toInt() and 0xFF) == ret) {
+                            for (k in beforeRet.indices) {
+                                var v = beforeRet[k].toInt() and 0xFFFF
+                                if (k == insnPatch!!.beforeReturnMethodIdxWord) {
+                                    val mi = newMethodIdxByRef.getOrNull(insnPatch.beforeReturnMethodRef)
+                                        ?: return Result.Failed(
+                                            "beforeReturnMethodRef=${insnPatch.beforeReturnMethodRef} 越界"
+                                        )
+                                    v = mi
+                                }
+                                built += v.toShort()
+                            }
+                        }
+                        built += ins
+                    }
+                    // ⚠️ header 16 字节**已经在上面写过了**（在 beforeRet 分支之前）。
+                    // 这里只 patch 两个字段 + 写 insns_size + 指令，绝不能重写整段
+                    // header（那会让 insns_size/指令整体错位 16 字节 —— 实测报
+                    // ArrayIndexOutOfBoundsException: Index 2374 out of bounds for length 456）。
+                    // ⚠️ header 的 insns_size(4B) 本该在「16 字节头」的最后 4 字节 ——
+                    // 但上面的通用路径把它写在指令区前（那里有 prefix 逻辑）。
+                    // 本分支要**自己写**那 4 字节（用 u32 追加而不是 patchU32：
+                    // 此刻 len 只有 newCo+12，patchU32 会报「原位修改越界」）。
+                    codeItemBuf.patchU16(newCo + DexFormat.CI_REGISTERS_SIZE, newRegs)
+                    codeItemBuf.patchU16(
+                        newCo + DexFormat.CI_OUTS_SIZE,
+                        maxOf(oldOuts, InstructionEncoder.requiredOuts(beforeRet)),
+                    )
+                    codeItemBuf.u32(built.size.toLong())
+                    built.forEach { codeItemBuf.u16(it.toInt() and 0xFFFF) }
+                    if (triesSize > 0) {
+                        if ((built.size and 1) != 0) codeItemBuf.u16(0)
+                        if (r != null) {
+                            codeItemBuf.bytes(r.tries)
+                            codeItemBuf.bytes(r.handlers)
+                        } else {
+                            return Result.Failed("code_item@$co 有 tries 但重映射失败")
+                        }
+                    }
+                    codeItemBuf.align(4)
+                    return@forEach
+                }
                 // ⚠️ insns_size 必须是**总条数**（新指令 + 原指令）。
                 // 只写新指令数会让 ART 认为这个方法只剩那几条指令，
                 // 于是它按错误长度推进，撞到下一项的起始字节上报
