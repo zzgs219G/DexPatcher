@@ -270,13 +270,14 @@ internal object PoolInjector {
             return Result.Failed("没有要登记的方法引用")
         }
         if (insnPatch != null) {
-            // insertBeforeReturn 模式：newInsns 为空、methodIdxWords 为空，
-            // 唯一的 method_idx 在 beforeReturn* 里 —— 按那条判，别要求等长。
+            // insertBeforeReturn 模式下：
+            //   · `newInsns` **可以为空**（只插 return 前）
+            //   · 也可以**同时给**（头插 `move-object vN, p0` 给新寄存器赋值 ——
+            //     不赋值的话 verifier 报「register vN has type Undefined」）
+            //   · 那时 `methodIdxWords` 只描述 newInsns 里的 invoke（可为空），
+            //     而 beforeReturn 的那一条走 beforeReturn* 三个字段。
             val useBeforeReturn = insnPatch.insertBeforeReturn != null
             if (useBeforeReturn) {
-                if (insnPatch.newInsns.isNotEmpty() || insnPatch.methodIdxWords.isNotEmpty()) {
-                    return Result.Failed("insertBeforeReturn 与 newInsns/methodIdxWords 互斥")
-                }
                 if (insnPatch.beforeReturnMethodIdxWord < 0 ||
                     insnPatch.beforeReturnMethodIdxWord >= insnPatch.insertBeforeReturn!!.size
                 ) {
@@ -288,6 +289,16 @@ internal object PoolInjector {
                 if (insnPatch.beforeReturnMethodRef !in refs.indices) {
                     return Result.Failed(
                         "beforeReturnMethodRef=${insnPatch.beforeReturnMethodRef} 越界（refs=${refs.size}）"
+                    )
+                }
+                // newInsns 的 methodIdxWords 若给了，必须与 refs 对得上
+                // （只有 newInsns 里确实有 invoke 才需要）
+                if (insnPatch.methodIdxWords.isNotEmpty() &&
+                    insnPatch.methodIdxWords.size != refs.size
+                ) {
+                    return Result.Failed(
+                        "methodIdxWords(${insnPatch.methodIdxWords.size} 个) 与 refs(${refs.size} 个) " +
+                            "不一一对应，回填会把下标写错位置"
                     )
                 }
             } else if (insnPatch.methodIdxWords.size != refs.size) {
@@ -1170,16 +1181,21 @@ internal object PoolInjector {
 
                 // ── 「在每个 return-void 前插入」模式（第③层兜底用）──
                 //
-                // 与 prefix 互斥（产物语义不同）。它要改 registers_size（+1）并把
-                // 原指令里所有参数区寄存器号 +1 —— 见 RegisterRenumber 的 KDoc。
+                // 可以与 `newInsns`（方法头插）**同时**给：头插负责
+                // `move-object vN, p0`（把 this 存进新寄存器），per-return 负责
+                // `invoke-static {vN}, LoaderInit->load(Context)V`。
+                //
+                // ⚠️⚠️ 两者必须配对：`insertBeforeReturn` 里引用的新寄存器
+                // **没有任何指令赋值**它的话就是「未初始化」→ ART verifier 报
+                // `register vN has type Undefined but expected Reference: ...`
+                // （dex 合法、dexlib2 能读）。
+                // smali 版（inject-direct-load.py）就是「方法开头 move-object
+                // new_reg, p0」+「每个 return 前 invoke」。字节层照抄这个组合。
                 val beforeRet = if (isPatchTarget) insnPatch!!.insertBeforeReturn else null
                 if (beforeRet != null) {
                     // ⚠️ debug_info：多点插入没法用单一 delta 平移（见 dropDbgTarget）。
                     // 这个 code_item 的 debug_info_off 已在上面写成 0（丢掉行号）。
                     // 段里那份照常重写 —— 别的共用者还要用它。
-                    if (prefix != null && prefix.isNotEmpty()) {
-                        return Result.Failed("newInsns 与 insertBeforeReturn 不能同时给")
-                    }
                     val oldRegs = src.u16(co + DexFormat.CI_REGISTERS_SIZE)
                     val insSize = src.u16(co + DexFormat.CI_INS_SIZE)
                     val threshold = oldRegs - insSize   // 参数区起点
@@ -1207,7 +1223,26 @@ internal object PoolInjector {
                     // 本样本两个方法实测 0 处误判（运气），不代表别的 App 也 0 处。
                     val ret = 0x0e   // return-void
                     val ops = DexOpcodes.forBytes(dexBytes)
-                    val built = ArrayList<Short>(oldInsns.size + beforeRet.size * 2)
+                    // 头插的 prefix（`move-object vN, p0`）也要进 built，
+                    // 且所有指令序号都要 +prefix.size。
+                    // ⚠️ prefix 里的寄存器号按「+1 之后」写（调用方负责，见 KDoc）。
+                    val preLen = prefix?.size ?: 0
+                    val built = ArrayList<Short>(oldInsns.size + beforeRet.size * 4 + preLen)
+                    if (prefix != null) {
+                        // prefix 里若有 invoke，它的 method_idx 也要回填
+                        // （同普通路径：`methodIdxWords[i] → newMethodIdxByRef[i]`）
+                        val backfill = HashMap<Int, Int>(insnPatch!!.methodIdxWords.size * 2)
+                        insnPatch.methodIdxWords.forEachIndexed { i, w ->
+                            if (w in 0 until preLen) {
+                                val mi = newMethodIdxByRef.getOrNull(i)
+                                    ?: return Result.Failed("methodIdxWords[$i] 越界的 ref")
+                                backfill[w] = mi
+                            }
+                        }
+                        prefix.forEachIndexed { i, w ->
+                            built += (backfill[i] ?: (w.toInt() and 0xFFFF)).toShort()
+                        }
+                    }
                     // 旧指令序号 → 新指令序号（按**字**计，不是按条数）。
                     // try_item 的 start_addr / insn_count、handler 的 addr 都是
                     // 指令序号 —— 插入后必须跟着挪，否则 catch 覆盖的区间会漂到
@@ -1261,7 +1296,12 @@ internal object PoolInjector {
                     codeItemBuf.patchU16(newCo + DexFormat.CI_REGISTERS_SIZE, newRegs)
                     codeItemBuf.patchU16(
                         newCo + DexFormat.CI_OUTS_SIZE,
-                        maxOf(oldOuts, InstructionEncoder.requiredOuts(beforeRet)),
+                        // ⚠️ prefix 里也可能有 invoke（如头插 loadLibrary），它同样要 outs
+                        maxOf(
+                            oldOuts,
+                            InstructionEncoder.requiredOuts(beforeRet),
+                            InstructionEncoder.requiredOuts(prefix ?: shortArrayOf()),
+                        ),
                     )
                     codeItemBuf.u32(built.size.toLong())
                     built.forEach { codeItemBuf.u16(it.toInt() and 0xFFFF) }

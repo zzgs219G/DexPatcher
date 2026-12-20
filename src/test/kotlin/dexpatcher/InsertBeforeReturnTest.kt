@@ -245,4 +245,57 @@ class InsertBeforeReturnTest {
             8, tries[0].exceptionHandlers.first().handlerCodeAddress,
         )
     }
+
+    /**
+     * ⚠️ **`newInsns`（方法头插）与 `insertBeforeReturn` 必须能同时给**。
+     *
+     * 这是 artifact-pipeline 第③层（`inject-direct-load.py`）的真实形态：
+     * ```
+     * 方法头:   move-object vN, p0          ← 头插（newInsns）
+     * 每个 return 前: invoke-static {vN}, LoaderInit->load(Context)V
+     * ```
+     * 没有那行 `move-object`，返回前读的 `vN` 就是**未初始化**的寄存器 →
+     * ART verifier 报 `register vN has type Undefined but expected Reference: ...`
+     * （dex 合法、dexlib2 能读，**只有运行时才炸**）。
+     *
+     * 2026-12-21：原先这两者被写成互斥（`Failed("不能同时给")`）。
+     */
+    @Test
+    fun `newInsns 头插与 insertBeforeReturn 可以同时给（第③层的真实形态）`() {
+        val dex = SynthDex.hostTwoReturns(registers = 4)
+        // move-object v4, p0  →  opcode 0x07（12x: A|B nibbles）
+        //   registers_size 4 → +1 后 5；ins_size=1（实例方法的 this）
+        //   p0 = v(5-1) = v4 → 新寄存器正好是 v4（+1 后的最后一个局部）
+        val moveObject = shortArrayOf((0x07 or (0 shl 4) or (4 shl 8)).toShort())
+        // invoke-static {v4}（35c：A=1 个寄存器，C=4）
+        val invokeV4 = shortArrayOf(
+            (0x71 or (1 shl 12)).toShort(), 0, (4).toShort(),
+        )
+
+        val r = PoolInjector.addMethodRefs(
+            dex,
+            refs = listOf(PoolInjector.MethodRefRequest("Lt/Host;", "helper", emptyList(), "V")),
+            insnPatch = PoolInjector.InsnPatch(
+                classType = "Lt/Host;", methodName = "run", methodSig = "()V",
+                newInsns = moveObject,
+                methodIdxWords = emptyList(),
+                insertBeforeReturn = invokeV4,
+                beforeReturnMethodIdxWord = 1, beforeReturnMethodRef = 0,
+            ),
+        )
+        assertTrue("应成功，实际 $r", r is PoolInjector.Result.Ok)
+        val out = (r as PoolInjector.Result.Ok).dex
+
+        val insns = SynthDex.insns(out, "Lt/Host;", "run")
+        assertEquals("应有一条 move-object 头插", 1, insns.count { it.opcode.name == "move-object" })
+        assertEquals("第 1 条应是 move-object", "move-object", insns.first().opcode.name)
+        assertEquals("应有 2 条 invoke-static（每个 return 前一条）",
+            2, insns.count { it.opcode.name == "invoke-static" })
+        // move-object 的目标寄存器 = insertBeforeReturn 里用的那个
+        val mv = insns.first() as com.android.tools.smali.dexlib2.iface.instruction.TwoRegisterInstruction
+        val invoke = insns.first { it.opcode.name == "invoke-static" }
+            as com.android.tools.smali.dexlib2.iface.instruction.FiveRegisterInstruction
+        assertEquals("move-object 的目标寄存器应等于 invoke 用的寄存器",
+            mv.getRegisterA(), invoke.getRegisterC())
+    }
 }

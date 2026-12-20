@@ -153,6 +153,7 @@ dex 文件被 ART 校验，违反以下任一条**产物能被 dexlib2 读、结
 | try 的指令序号 | 插指令后 `try_item` 的 `start_addr`/`insn_count` 与 handler 的 `addr` 都要**按指令序号**平移（头插是单一 delta；`insertBeforeReturn` 是逐段的 addrMap）。`insn_count` 要用 `map(end)-map(start)` 重算，不是照抄 |
 | `debug_info` 多点插入 | `insertBeforeReturn` 是**多点**插入（各点平移量不同）→ 无法用单一 delta 平移 → 丢掉该 code_item 的 `debug_info_off`（写 0）。⚠️ 别去删段 —— 真实 dex 里 debug_info **高度共用**（17/33/22 个方法引用同一份） |
 | return-void 扫描 | 必须**按指令边界**解码，不能按 word 扫低字节 `0x0e`：`const/16 v0, 0xe` 的字面量字就是 `0x000e` |
+| `insertBeforeReturn` 的新寄存器 | 必须**给那个新寄存器赋值**（`newInsns` 头插 `move-object vN, p0`）—— 不赋值就是未初始化 → ART verifier 报 `has type Undefined`。这两个字段**可以同时给**（0.1.7 起；原先互斥 → 第③层在真实 dex 上没法用） |
 | `-s` 模式没有 `--no-debug-info` | `apktool d -r -s` 不反汇编 → 不解 dex → `--no-debug-info` 没机会做。实测样本仍有 887 个 debug_info |
 
 ---
