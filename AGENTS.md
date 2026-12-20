@@ -118,6 +118,21 @@ dex 文件被 ART 校验，违反以下任一条**产物能被 dexlib2 读、结
 | 已废弃 | `DexPatcher.replaceCode` | 原位追加，**违反 ART 约束**，`@Deprecated` |
 
 **`FastInjector` 的注释曾写「能增量 → DexPatcher.replaceCode」是错的**（代码走 `PoolInjector`）。
+
+### 2.1b 公开 API 一览（5 个能力，给消费方用）
+
+| 对象 | 做什么 | 谁在用 |
+|---|---|---|
+| `FastInjector.tryInject` | 往方法**开头**插 invoke（顺带登记 method_ids） | jian_box、Dex2C、artifact-pipeline |
+| `MarkNative.mark` | 把方法标 native（`access_flags|=0x100`、`code_off=0`） | Dex2C（`d2cbridge`） |
+| `DexClassBuilder.addClasses` | **新建类/字段/方法**（含 `const-string` 回填） | → |
+| `DexEdit.replaceInsns` | 等长改写指令（不改长度） | （少用） |
+| `PoolInjector.InsnPatch.insertBeforeReturn` | 每个 `return-void` 前插指令 + `registers_size`+1 | → artifact-pipeline 第③层 |
+| `RegisterRenumber`（internal） | `registers_size`+1 后的寄存器重编号 | 上面那条用 |
+
+⚠️ `DexClassBuilder` **不支持 tries**（`CodeItemBuilder` 硬编码 `tries_size=0`）。
+带 try 的注入类（Guard/LoaderInit 都有）走「dexlib2 `SmaliBuilder` 单独汇编成
+`classes2.dex`」的路 —— 实测可行（待办 §1.3）。
 改注释前先 grep 实际调用。
 
 ### 2.2 已知的陷阱（都是踩过的，别再犯）
@@ -160,6 +175,7 @@ dex 文件被 ART 校验，违反以下任一条**产物能被 dexlib2 读、结
 
 ## 5. 文档规矩
 
+- `docs/待办.md`：**交接文档**（现状 / 下一步 / 实测数据 / 卡点）—— 先读这份。
 - `docs/架构文档.md`：架构 + 缺陷审核 + 分级设计方案（L0–L4）。
 - `docs/流程文档.md`：项目树、构建/测试/发布流程。
 - `docs/发布流程.md`：发布每一步。
@@ -169,12 +185,16 @@ dex 文件被 ART 校验，违反以下任一条**产物能被 dexlib2 读、结
 
 ---
 
-## 6. 未完成的（2026-12-20 状态）
+## 6. 未完成的（2026-12-20 深夜）
+
+**详见 `docs/待办.md`**（那里有完整的下一步与实测数据）。摘要：
 
 | 项 | 状态 |
 |---|---|
+| Dex2C 接字节层 | ✅ 已接（整条链 45.8s → 13.9s） |
+| **artifact-pipeline 接字节层** | ❌ **没改 `protect.sh`**（手工验证已通过，见待办 §3） |
+| `InsnPatch` 的 string_idx 回填 | ❌ 缺（第①层 inject-loadlib 要插 const-string 需要它） |
+| `insertBeforeReturn` 真实 dex 验证 | ❌ 只在合成 dex 上测过 |
 | L0/L1/L2 分级增量（架构文档 §3.3） | ❌ 只设计，没实现；现在跑的是 `PoolInjector` 全段重排 |
-| L2 的收益数字 | ❌ 未实测 |
-| `docs/` 外的大文档 | ✅ 已归入 `docs/`（本文件 + 三份） |
-| jian_box 切依赖 | ❌ `apkforge-core` 里 22 个原文件还在（重复两份） |
-| `./gradlew test` 的 13 条 skip | ❌ 老测试仍依赖外部样本（新增的已合成） |
+| jian_box 升 0.1.4 | ❌ 还钉在 0.1.1 |
+| GitHub Packages 发布 | ❌ workflow 已配，但没带 `write:packages` 的 token |
