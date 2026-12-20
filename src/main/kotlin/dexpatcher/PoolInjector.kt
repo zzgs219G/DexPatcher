@@ -109,6 +109,16 @@ internal object PoolInjector {
          * 与 [methodIdxWords] 等长。null 表示「按顺序对应 refs」。
          */
         val methodIdxRefs: List<Int>? = null,
+        /**
+         * `insns` 里哪些字是 `string_idx`（`const-string` / `const-string/jumbo` 的
+         * 池下标位置），与 [stringIdxRefs] 一一对应。
+         *
+         * 用途：`<clinit>` 里的 `const-string v0, "stub"`（给 loadLibrary 用）——
+         * 那句的 string_idx 必须指向**新 dex 里**的字符串（池重排后就变了）。
+         */
+        val stringIdxWords: List<Int>? = null,
+        /** 与 [stringIdxWords] 一一对应：每个 string_idx 字引用 [strings] 的下标 */
+        val stringIdxRefs: List<Int>? = null,
     )
 
     /** 新类里的一个字段。 */
@@ -270,6 +280,11 @@ internal object PoolInjector {
         refs: List<MethodRefRequest>,
         classes: List<NewClassRequest>,
         onStage: ((String) -> Unit)? = null,
+        /**
+         * 新方法体里 `const-string` 引用的额外字符串（[NewMethod.stringIdxRefs] 的下标
+         * 指的是这个列表）。它们会被加进 string_ids，回填时按新池下标写回。
+         */
+        strings: List<String> = emptyList(),
     ): Result {
         if (classes.isEmpty() && refs.isEmpty()) return Result.Failed("没有要新建的类")
         for (c in classes) {
@@ -289,6 +304,7 @@ internal object PoolInjector {
             insnPatch = null,
             onStage = onStage,
             newClasses = classes,
+            strings = strings,
         )
     }
 
@@ -298,6 +314,7 @@ internal object PoolInjector {
         insnPatch: InsnPatch?,
         onStage: ((String) -> Unit)?,
         newClasses: List<NewClassRequest> = emptyList(),
+        strings: List<String> = emptyList(),
     ): Result {
         val src = DexBuffer(dexBytes)
         runCatching { validate(src) }.getOrElse {
@@ -348,6 +365,9 @@ internal object PoolInjector {
                 wanted += r.returnType
                 wanted += r.paramTypes
             }
+            // 新方法体里 const-string 引用的字符串
+            strings.forEach { wanted += it }
+
             // 新类自身的字符串：类名/父类/接口、字段名与类型、源文件名
             newClasses.forEach { c ->
                 wanted += c.className
@@ -1019,6 +1039,28 @@ internal object PoolInjector {
                                 val mi = newMethodIdxByRef.getOrNull(ri)
                                     ?: return Result.Failed("${c.className}.${m.name} 引用了不存在的 ref[$ri]")
                                 insns[w] = mi.toShort()
+                            }
+                        }
+                        // 回填 string_idx（const-string / const-string/jumbo 的池下标位）
+                        // stringIdxRefs 的下标指的是入参 `strings` 的索引。
+                        val sWords = m.stringIdxWords
+                        if (sWords != null) {
+                            val sRefs = m.stringIdxRefs
+                            if (sRefs != null && sRefs.size != sWords.size) {
+                                return Result.Failed(
+                                    "${c.className}.${m.name} 的 stringIdxWords 与 stringIdxRefs 不等长"
+                                )
+                            }
+                            sWords.forEachIndexed { wi, w ->
+                                if (w !in insns.indices) {
+                                    return Result.Failed("${c.className}.${m.name} 的 stringIdxWord $w 越界")
+                                }
+                                val si = sRefs?.get(wi)
+                                    ?: return Result.Failed("${c.className}.${m.name} 的 stringIdxWords 缺 stringIdxRefs")
+                                val s = strings.getOrNull(si)
+                                    ?: return Result.Failed("${c.className}.${m.name} 引用了不存在的 strings[$si]")
+                                val newStrIdx = strIdx(s)   // 合并排序后的新池下标
+                                insns[w] = newStrIdx.toShort()
                             }
                         }
                         // registers_size / ins_size：参数个数 + this（非 static）

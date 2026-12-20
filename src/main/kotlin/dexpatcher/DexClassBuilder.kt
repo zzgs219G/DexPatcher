@@ -77,6 +77,10 @@ object DexClassBuilder {
         val insns: ShortArray? = null,
         val methodIdxWords: List<Int>? = null,
         val methodIdxRefs: List<Int>? = null,
+        /** `insns` 里哪些字是 `string_idx`（const-string 的池下标位） */
+        val stringIdxWords: List<Int>? = null,
+        /** 与 [stringIdxWords] 一一对应：引用 `strings` 里的第几个 */
+        val stringIdxRefs: List<Int>? = null,
     )
 
     /** 新类里的一个字段。 */
@@ -111,6 +115,11 @@ object DexClassBuilder {
         dexBytes: ByteArray,
         classes: List<ClassDef>,
         extraRefs: List<Ref> = emptyList(),
+        /**
+         * 新方法体里 `const-string` 引用的字符串（`Method.stringIdxRefs` 的下标
+         * 指的是这个列表的下标）。会被加进 `string_ids`。
+         */
+        strings: List<String> = emptyList(),
     ): Result {
         if (classes.isEmpty()) return Result.Failed("没有要新建的类")
         val internalClasses = classes.map { c ->
@@ -131,8 +140,9 @@ object DexClassBuilder {
                         accessFlags = m.accessFlags,
                         insns = m.insns,
                         methodIdxWords = m.methodIdxWords,
-                        // 方法引用的下标：先 extraRefs，再新类自身的方法（见 PoolInjector 约定）
                         methodIdxRefs = m.methodIdxRefs,
+                        stringIdxWords = m.stringIdxWords,
+                        stringIdxRefs = m.stringIdxRefs,
                     )
                 },
             )
@@ -141,6 +151,7 @@ object DexClassBuilder {
             dexBytes,
             extraRefs.map { PoolInjector.MethodRefRequest(it.owner, it.name, it.paramTypes, it.returnType) },
             internalClasses,
+            strings = strings,
         )
         return when (r) {
             is PoolInjector.Result.Ok -> Result.Ok(r.dex, r.methodIdxs.toList(), r.note)
