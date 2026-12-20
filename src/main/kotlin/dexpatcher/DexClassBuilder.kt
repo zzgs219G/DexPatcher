@@ -166,4 +166,62 @@ object DexClassBuilder {
         val paramTypes: List<String> = emptyList(),
         val returnType: String = "V",
     )
+
+    /**
+     * 往**已存在的类**里加方法（`addClasses` 是新建整个类，这个不是）。
+     *
+     * 用途：artifact-pipeline 的 `--dex2c` 路径 —— `mark-native` 把转译过的
+     * 方法标成 native 后，要给这些类插 `System.loadLibrary("nc")`（在 `<clinit>` 里）。
+     * 真实 dex 里多数类**没有 `<clinit>`**（实测样本 3 个转译类里 2 个没有），
+     * 那时必须新建一个 —— 而 [addClasses] 只能新建**整个类**。
+     *
+     * @param methods 要加的 (类名 → 方法) 列表；`className` 必须是 dex 里**已有**的类，
+     *                找不到就 `Failed`（不静默忽略）
+     * @param extraRefs 新方法体里引用的**外部方法**（如 `System.loadLibrary`）——
+     *                  `Method.methodIdxRefs` 的下标指的是这个列表
+     * @param strings 新方法体里 `const-string` 引用的字符串
+     *                （`Method.stringIdxRefs` 的下标指的是这个列表）
+     */
+    fun addMethodsToClasses(
+        dexBytes: ByteArray,
+        methods: List<TargetMethod>,
+        extraRefs: List<Ref> = emptyList(),
+        strings: List<String> = emptyList(),
+    ): Result {
+        if (methods.isEmpty()) return Result.Failed("没有要添加的方法")
+        val reqs = methods.map { t ->
+            PoolInjector.AddMethodRequest(
+                className = t.className,
+                method = PoolInjector.NewMethod(
+                    name = t.method.name,
+                    paramTypes = t.method.paramTypes,
+                    returnType = t.method.returnType,
+                    accessFlags = t.method.accessFlags,
+                    insns = t.method.insns,
+                    methodIdxWords = t.method.methodIdxWords,
+                    methodIdxRefs = t.method.methodIdxRefs,
+                    stringIdxWords = t.method.stringIdxWords,
+                    stringIdxRefs = t.method.stringIdxRefs,
+                ),
+            )
+        }
+        val r = PoolInjector.addMethods(
+            dexBytes,
+            reqs,
+            extraRefs = extraRefs.map {
+                PoolInjector.MethodRefRequest(it.owner, it.name, it.paramTypes, it.returnType)
+            },
+            strings = strings,
+        )
+        return when (r) {
+            is PoolInjector.Result.Ok -> Result.Ok(r.dex, r.methodIdxs.toList(), r.note)
+            is PoolInjector.Result.Failed -> Result.Failed(r.reason)
+        }
+    }
+
+    /** [addMethodsToClasses] 的一项：往哪个类加哪个方法。 */
+    data class TargetMethod(
+        val className: String,
+        val method: Method,
+    )
 }

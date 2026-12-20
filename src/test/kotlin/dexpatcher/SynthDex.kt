@@ -181,6 +181,21 @@ internal object SynthDex {
     fun hostOnlyHelper(): ByteArray = build(listOf(method("Lt/Host;", "helper")))
 
     /**
+     * `Lt/Host;` 里**没有 `<clinit>`**（只有 `helper` 与 `run`）——
+     * 测「往已有类里加一个 `<clinit>`」（[PoolInjector.AddMethodRequest]）。
+     *
+     * 这是 artifact-pipeline `--dex2c` 路径的真实场景：`mark-native` 要给
+     * 转译过的类插 `System.loadLibrary("nc")`，而实测样本 3 个转译类里
+     * **2 个没有 `<clinit>`**。
+     */
+    fun hostNoClinit(): ByteArray = build(
+        listOf(
+            method("Lt/Host;", "helper"),
+            method("Lt/Host;", "run", registers = 4),
+        )
+    )
+
+    /**
      * `run()` 只有 **1 个寄存器**（实例方法的 `this`，`ins_size=1`）→
      * **没有局部寄存器**。测 `tryInjectLoadLibrary` 的「插 `const-string v0`
      * 会覆盖参数」拒绝分支（同 `inject-loadlib.py` 的 `no-local-register`）。

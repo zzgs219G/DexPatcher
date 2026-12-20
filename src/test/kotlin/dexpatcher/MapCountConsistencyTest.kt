@@ -107,4 +107,32 @@ class MapCountConsistencyTest {
             mapOff + 4 + cnt * DexFormat.MAP_ITEM_WIDTH,
         )
     }
+
+    /**
+     * 同一条判据，但走 [DexClassBuilder.addClasses]（新建类 + 方法体）——
+     * 「新建的 code_item 有没有进 map 计数」。
+     */
+    @Test
+    fun `DexClassBuilder 的 map code_item 计数包含新建类的方法`() {
+        val dex = SynthDex.hostNoClinit()
+        val before = mapCount(dex, DexFormat.TYPE_CODE_ITEM)
+        val r = DexClassBuilder.addClasses(
+            dex,
+            listOf(
+                DexClassBuilder.ClassDef(
+                    className = "Lt/New;",
+                    superClass = "Ljava/lang/Object;",
+                    methods = listOf(
+                        DexClassBuilder.Method(
+                            name = "<init>", accessFlags = 0x10001,
+                            insns = shortArrayOf(0x0e),
+                        ),
+                    ),
+                ),
+            ),
+        )
+        assertTrue("应成功，实际 $r", r is DexClassBuilder.Result.Ok)
+        val after = mapCount((r as DexClassBuilder.Result.Ok).dex, DexFormat.TYPE_CODE_ITEM)
+        assertEquals("新建类的一个有方法体的方法 → map code_item 应 +1", before + 1, after)
+    }
 }

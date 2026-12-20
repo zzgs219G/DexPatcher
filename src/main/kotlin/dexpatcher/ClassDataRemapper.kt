@@ -52,8 +52,19 @@ internal object ClassDataRemapper {
      * @param data 原 dex 字节
      * @param offset class_data_item 的原偏移
      * @param maps 索引映射表
+     * @param extraDirect 追加到 `direct_methods` 段的新方法（`(method_idx, accessFlags, 绝对 code_off)`）
+     * @param extraVirtual 追加到 `virtual_methods` 段的新方法
+     *
+     * ⚠️ 追加的项会**一起按 method_idx 排序**再差分编码 ——
+     * `method_idx_diff` 必须非负（递增），直接接到尾部会破坏这一点。
      */
-    fun remap(data: ByteArray, offset: Int, maps: Maps): ByteArray {
+    fun remap(
+        data: ByteArray,
+        offset: Int,
+        maps: Maps,
+        extraDirect: List<Triple<Int, Long, Long>> = emptyList(),
+        extraVirtual: List<Triple<Int, Long, Long>> = emptyList(),
+    ): ByteArray {
         var p = offset
 
         val (staticSize, n1) = Leb128.readUleb128(data, p); p += n1
@@ -110,8 +121,11 @@ internal object ClassDataRemapper {
 
         val newStatic = remapFields(staticFields)
         val newInstance = remapFields(instanceFields)
-        val newDirect = remapMethods(directMethods)
-        val newVirtual = remapMethods(virtualMethods)
+        // ⚠️ 追加后必须**重新排序**（按 method_idx 升序）：
+        // `method_idx_diff` 是差分，非负要求下标递增。只 append 到尾部会破坏这一点，
+        // 差分变成负数 → 写 uleb128 时溢出 → dex 结构崩（dexlib2 也读不出来）。
+        val newDirect = (remapMethods(directMethods) + extraDirect).sortedBy { it.first }
+        val newVirtual = (remapMethods(virtualMethods) + extraVirtual).sortedBy { it.first }
 
         // ── 重新编码 ──
         val out = mutableListOf<Byte>()

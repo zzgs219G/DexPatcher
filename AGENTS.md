@@ -119,7 +119,7 @@ dex 文件被 ART 校验，违反以下任一条**产物能被 dexlib2 读、结
 
 **`FastInjector` 的注释曾写「能增量 → DexPatcher.replaceCode」是错的**（代码走 `PoolInjector`）。
 
-### 2.1b 公开 API 一览（6 个能力，给消费方用）
+### 2.1b 公开 API 一览（7 个能力，给消费方用）
 
 | 对象 | 做什么 | 谁在用 |
 |---|---|---|
@@ -127,6 +127,7 @@ dex 文件被 ART 校验，违反以下任一条**产物能被 dexlib2 读、结
 | `FastInjector.tryInjectLoadLibrary` | 头插 `const-string v0,"nc"` + `System.loadLibrary` | → artifact-pipeline 第①层 |
 | `MarkNative.mark` | 把方法标 native（`access_flags|=0x100`、`code_off=0`） | Dex2C（`d2cbridge`） |
 | `DexClassBuilder.addClasses` | **新建类/字段/方法**（含 `const-string` 回填） | jian_box、Dex2C |
+| `DexClassBuilder.addMethodsToClasses` | 给**已存在**的类加方法（如 `<clinit>`） | → artifact-pipeline（mark-native 用） |
 | `DexEdit.replaceInsns` | 等长改写指令（不改长度） | （少用） |
 | `PoolInjector.InsnPatch.insertBeforeReturn` | 每个 `return-void` 前插指令 + `registers_size`+1（**支持带 try**） | → artifact-pipeline 第③层 |
 | `RegisterRenumber`（internal） | `registers_size`+1 后的寄存器重编号 | 上面那条用 |
@@ -146,7 +147,9 @@ dex 文件被 ART 校验，违反以下任一条**产物能被 dexlib2 读、结
 | `debug_info` | 头部插了 N 条指令，debug_info 里所有 addr（指令序号）要 +N，否则行号整体偏 N |
 | `debug_info_off` | `CodeItemBuilder.build(...)` 必须把原 `debug_info_off` 传下去，默认 0 会丢行号 |
 | 多条 calls | 每条 invoke 的 `method_idx` 回填位置**各自不同**（由 `InstructionEncoder` 报），不能共用一个下标 |
-| `map_list` 计数 | 追加了 code_item / class_data_item，count 要 +1，且漏建项（原 map 无 code_item）也要补 |
+| `map_list` 计数 | 追加了 code_item / class_data_item，count 要 +1，且漏建项（原 map 无 code_item）也要补。⚠️「新建的 class_data / code_item」（新建类的方法 + 往已有类加的方法）也要算进去 —— 原先只算「重建的旧项」，dexlib2 读得出来、**只有 ART 拒收**（0.1.6 修） |
+| `highestRegisterUsed` 的 31c | `const-string v0` 是 **31c**（w==2）；只处理 `w==1` 与 35c/3rc 时 `registers_size` 会被算成 **0**（真实 dex 上才发现，合成 dex 没暴露）。判据用 dexlib2 的 `Format`，别手写 opcode 表 |
+| 给已有类加方法 | 只能改 `class_data_item`（追加项），**类定义/字段/注解/static_values 一律不动**。⚠️ 追加项的 `method_idx_diff` 必须**重新排序**（差分非负）；⚠️ `sec.classDefs` 里的 `classIdx` 是**旧**下标 |
 | try 的指令序号 | 插指令后 `try_item` 的 `start_addr`/`insn_count` 与 handler 的 `addr` 都要**按指令序号**平移（头插是单一 delta；`insertBeforeReturn` 是逐段的 addrMap）。`insn_count` 要用 `map(end)-map(start)` 重算，不是照抄 |
 | `debug_info` 多点插入 | `insertBeforeReturn` 是**多点**插入（各点平移量不同）→ 无法用单一 delta 平移 → 丢掉该 code_item 的 `debug_info_off`（写 0）。⚠️ 别去删段 —— 真实 dex 里 debug_info **高度共用**（17/33/22 个方法引用同一份） |
 | return-void 扫描 | 必须**按指令边界**解码，不能按 word 扫低字节 `0x0e`：`const/16 v0, 0xe` 的字面量字就是 `0x000e` |

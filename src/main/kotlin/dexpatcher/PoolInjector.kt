@@ -130,6 +130,24 @@ internal object PoolInjector {
         val isStatic: Boolean = false,
     )
 
+    /**
+     * 往**已存在的类**里加方法。
+     *
+     * 用途：artifact-pipeline 的 `--dex2c` 路径 —— `mark-native` 把转译过的方法
+     * 标成 native 后，还要给这些类插 `System.loadLibrary("nc")`（在 `<clinit>` 里）。
+     * 真实 dex 里多数类**没有 `<clinit>`**（实测样本 3 个转译类里 2 个没有），
+     * 那时必须新建一个 —— 而 [NewClassRequest] 只能新建**整个类**。
+     *
+     * ⚠️ 与新建类的区别：目标类已经存在 → 它的 `class_defs` / `annotations` /
+     * `static_values` / 字段全都**不能动**，只改 `class_data_item`（追加一条方法）。
+     *
+     * ⚠️ `className` 必须指向 dex 里**已有**的类；找不到就 `Failed`（不静默忽略）。
+     */
+    data class AddMethodRequest(
+        val className: String,
+        val method: NewMethod,
+    )
+
     sealed interface Result {
         data class Ok(
             val dex: ByteArray,
@@ -406,6 +424,48 @@ internal object PoolInjector {
         )
     }
 
+    /**
+     * 往**已存在的类**里加方法（[AddMethodRequest]）。
+     *
+     * 与 [addClasses] 的区别：目标类已经存在 —— 类定义 / 字段 / 注解 / static_values
+     * 全都不动，只改 `class_data_item`（追加方法项）。
+     *
+     * `Result.methodIdxs` 与 `addMethods` 一一对应（按入参顺序）。
+     */
+    fun addMethods(
+        dexBytes: ByteArray,
+        addMethods: List<AddMethodRequest>,
+        onStage: ((String) -> Unit)? = null,
+        /** 新方法体里 `const-string` 引用的字符串（[NewMethod.stringIdxRefs] 的下标） */
+        strings: List<String> = emptyList(),
+        /**
+         * 新方法体里引用的**外部方法**（比如 `<clinit>` 里的 `System.loadLibrary`）。
+         *
+         * 这些引用会登记进 `method_ids`；`NewMethod.methodIdxRefs` 的下标指的
+         * 就是这个列表。**不传的话 `methodIdxRefs` 缺省会指向「新增方法自身」**
+         * （那是绝大多数情况下的错值）。
+         */
+        extraRefs: List<MethodRefRequest> = emptyList(),
+    ): Result {
+        if (addMethods.isEmpty()) return Result.Failed("没有要添加的方法")
+        for (a in addMethods) {
+            if (!a.className.startsWith("L") || !a.className.endsWith(";")) {
+                return Result.Failed("类名必须是 Lxxx; 形式：${a.className}")
+            }
+            if (a.method.name.isEmpty()) {
+                return Result.Failed("${a.className} 里要添加的方法名为空")
+            }
+        }
+        return addMethodRefsImpl(
+            dexBytes,
+            refs = extraRefs,
+            insnPatch = null,
+            onStage = onStage,
+            addMethods = addMethods,
+            strings = strings,
+        )
+    }
+
     private fun addMethodRefsImpl(
         dexBytes: ByteArray,
         refs: List<MethodRefRequest>,
@@ -413,6 +473,7 @@ internal object PoolInjector {
         onStage: ((String) -> Unit)?,
         newClasses: List<NewClassRequest> = emptyList(),
         strings: List<String> = emptyList(),
+        addMethods: List<AddMethodRequest> = emptyList(),
     ): Result {
         val src = DexBuffer(dexBytes)
         runCatching { validate(src) }.getOrElse {
@@ -453,7 +514,14 @@ internal object PoolInjector {
                     MethodRefRequest(c.className, m.name, m.paramTypes, m.returnType)
                 }
             }
-            val effectiveRefs: List<MethodRefRequest> = refs + classMethodRefs
+            // 往已有类里加的方法：它们也要登记进 method_ids（引用=定义同一三元组）
+            val addedMethodRefs: List<MethodRefRequest> = addMethods.map { a ->
+                MethodRefRequest(
+                    a.className, a.method.name, a.method.paramTypes, a.method.returnType,
+                )
+            }
+            val effectiveRefs: List<MethodRefRequest> =
+                refs + classMethodRefs + addedMethodRefs
 
             val wanted = LinkedHashSet<String>()
             effectiveRefs.forEach { r ->
@@ -1296,65 +1364,90 @@ internal object PoolInjector {
             // 注意：classMethodRefs 是 `effectiveRefs` 里 `refs.size` 之后的那一段，
             // 与 `newClasses.flatMap { it.methods }` 一一对应。
             val newMethodCodeRel = HashMap<String, Int>()   // "类名->方法名签名" → code_item 段内偏移
+
+            /**
+             * 造一个**新方法**的 code_item（回填 method_idx / string_idx 之后），
+             * 返回它在 code_item 段里的偏移。
+             *
+             * 新建类的方法（[newClasses]）与往已有类加的方法（[addMethods]）
+             * 走的是同一套逻辑 —— 前者按 `newClasses.flatMap` 的顺序展开，
+             * 后者按 `addMethods` 的顺序展开。
+             *
+             * @param refIdx 这个方法自身在 `effectiveRefs` 里的下标
+             *               （`methodIdxWords` 缺省时按顺序对应用它）
+             */
+            fun buildNewMethodCodeItem(
+                ownerClass: String, m: NewMethod, refIdx: Int,
+            ): Result.Failed? {
+                if (m.insns == null) return null   // native/abstract：无方法体
+                val insns = m.insns
+                // 回填 method_idx（同 InsnPatch 的规则：words/refs 一一对应）
+                val words = m.methodIdxWords
+                val refIds = m.methodIdxRefs
+                if (words != null) {
+                    if (words.size != (refIds?.size ?: words.size)) {
+                        return Result.Failed("$ownerClass.${m.name} 的 methodIdxWords 与 methodIdxRefs 不等长")
+                    }
+                    words.forEachIndexed { wi, w ->
+                        if (w !in insns.indices) return Result.Failed("$ownerClass.${m.name} 的 methodIdxWord $w 越界")
+                        val ri = refIds?.get(wi) ?: refIdx
+                        val mi = newMethodIdxByRef.getOrNull(ri)
+                            ?: return Result.Failed("$ownerClass.${m.name} 引用了不存在的 ref[$ri]")
+                        insns[w] = mi.toShort()
+                    }
+                }
+                // 回填 string_idx（const-string / const-string/jumbo 的池下标位）
+                // stringIdxRefs 的下标指的是入参 `strings` 的索引。
+                val sWords = m.stringIdxWords
+                if (sWords != null) {
+                    val sRefs = m.stringIdxRefs
+                    if (sRefs != null && sRefs.size != sWords.size) {
+                        return Result.Failed(
+                            "$ownerClass.${m.name} 的 stringIdxWords 与 stringIdxRefs 不等长"
+                        )
+                    }
+                    sWords.forEachIndexed { wi, w ->
+                        if (w !in insns.indices) {
+                            return Result.Failed("$ownerClass.${m.name} 的 stringIdxWord $w 越界")
+                        }
+                        val si = sRefs?.get(wi)
+                            ?: return Result.Failed("$ownerClass.${m.name} 的 stringIdxWords 缺 stringIdxRefs")
+                        val s = strings.getOrNull(si)
+                            ?: return Result.Failed("$ownerClass.${m.name} 引用了不存在的 strings[$si]")
+                        val newStrIdx = strIdx(s)   // 合并排序后的新池下标
+                        insns[w] = newStrIdx.toShort()
+                    }
+                }
+                // registers_size / ins_size：参数个数 + this（非 static）
+                val isStatic = (m.accessFlags and 0x8) != 0
+                val insSize = m.paramTypes.size + if (isStatic) 0 else 1
+                val registers = maxOf(insSize, highestRegisterUsed(insns) + 1)
+                val outs = InstructionEncoder.requiredOuts(insns)
+                codeItemBuf.align(4)
+                val rel = codeItemBuf.position
+                newMethodCodeRel["$ownerClass->${m.name}(" +
+                    m.paramTypes.joinToString("") + ")${m.returnType}"] = rel
+                codeItemBuf.bytes(
+                    CodeItemBuilder.build(registers, insSize, outs, insns, 0L)
+                )
+                codeItemBuf.align(4)
+                return null
+            }
+
             run {
                 var flat = 0
                 for (c in newClasses) {
                     for (m in c.methods) {
                         val refIdx = refs.size + flat   // effectiveRefs 里的下标
                         flat++
-                        if (m.insns == null) continue   // native/abstract：无方法体
-                        val insns = m.insns
-                        // 回填 method_idx（同 InsnPatch 的规则：words/refs 一一对应）
-                        val words = m.methodIdxWords
-                        val refIds = m.methodIdxRefs
-                        if (words != null) {
-                            if (words.size != (refIds?.size ?: words.size)) {
-                                return Result.Failed("${c.className}.${m.name} 的 methodIdxWords 与 methodIdxRefs 不等长")
-                            }
-                            words.forEachIndexed { wi, w ->
-                                if (w !in insns.indices) return Result.Failed("${c.className}.${m.name} 的 methodIdxWord $w 越界")
-                                val ri = refIds?.get(wi) ?: refIdx
-                                val mi = newMethodIdxByRef.getOrNull(ri)
-                                    ?: return Result.Failed("${c.className}.${m.name} 引用了不存在的 ref[$ri]")
-                                insns[w] = mi.toShort()
-                            }
-                        }
-                        // 回填 string_idx（const-string / const-string/jumbo 的池下标位）
-                        // stringIdxRefs 的下标指的是入参 `strings` 的索引。
-                        val sWords = m.stringIdxWords
-                        if (sWords != null) {
-                            val sRefs = m.stringIdxRefs
-                            if (sRefs != null && sRefs.size != sWords.size) {
-                                return Result.Failed(
-                                    "${c.className}.${m.name} 的 stringIdxWords 与 stringIdxRefs 不等长"
-                                )
-                            }
-                            sWords.forEachIndexed { wi, w ->
-                                if (w !in insns.indices) {
-                                    return Result.Failed("${c.className}.${m.name} 的 stringIdxWord $w 越界")
-                                }
-                                val si = sRefs?.get(wi)
-                                    ?: return Result.Failed("${c.className}.${m.name} 的 stringIdxWords 缺 stringIdxRefs")
-                                val s = strings.getOrNull(si)
-                                    ?: return Result.Failed("${c.className}.${m.name} 引用了不存在的 strings[$si]")
-                                val newStrIdx = strIdx(s)   // 合并排序后的新池下标
-                                insns[w] = newStrIdx.toShort()
-                            }
-                        }
-                        // registers_size / ins_size：参数个数 + this（非 static）
-                        val isStatic = (m.accessFlags and 0x8) != 0
-                        val insSize = m.paramTypes.size + if (isStatic) 0 else 1
-                        val registers = maxOf(insSize, highestRegisterUsed(insns) + 1)
-                        val outs = InstructionEncoder.requiredOuts(insns)
-                        codeItemBuf.align(4)
-                        val rel = codeItemBuf.position
-                        newMethodCodeRel["${c.className}->${m.name}(" +
-                            m.paramTypes.joinToString("") + ")${m.returnType}"] = rel
-                        codeItemBuf.bytes(
-                            CodeItemBuilder.build(registers, insSize, outs, insns, 0L)
-                        )
-                        codeItemBuf.align(4)
+                        buildNewMethodCodeItem(c.className, m, refIdx)?.let { return it }
                     }
+                }
+                // 往已有类里加的方法（`effectiveRefs` 里排在 newClasses 方法之后）
+                val baseIdx = refs.size + classMethodRefs.size
+                addMethods.forEachIndexed { i, a ->
+                    buildNewMethodCodeItem(a.className, a.method, baseIdx + i)
+                        ?.let { return it }
                 }
             }
 
@@ -1784,12 +1877,78 @@ internal object PoolInjector {
                 codeOffMap = absCodeOffMap,
             )
             val newClassDataOffsets = HashMap<Int, Int>()   // 旧偏移 → 段内偏移
+
+            // ── 「往已有类里加方法」的预处理 ──
+            //
+            // 把 addMethods 按类名归组，算出每个 (method_idx, accessFlags, 绝对 code_off)。
+            // 绝对 code_off 现在才知道（codeItemBase 刚算出来）。
+            //
+            // ⚠️ 只针对**已存在**的类（`className` 在 class_defs 里能查到）。
+            // 若目标类不存在 → Failed（不静默忽略：那是调用方写错了类名）。
+            val addMethodsByClass = HashMap<String, MutableList<Triple<Int, Long, Int>>>()
+            // 与上面并列：每个类里「哪些是要追加的构造器」（名字判断放在分组时做，
+            // 免得在下面重复扫 addMethods）
+            val addMethodsCtor = HashMap<String, MutableSet<Int>>()   // 类名 → 构造器的 method_idx
+            run {
+                val baseIdx = refs.size + classMethodRefs.size
+                addMethods.forEachIndexed { i, a ->
+                    val mi = newMethodIdxByRef.getOrNull(baseIdx + i)
+                        ?: return Result.Failed("无法定位新增方法的 method_idx（${a.className}.${a.method.name}）")
+                    val sig = "(" + a.method.paramTypes.joinToString("") + ")${a.method.returnType}"
+                    val codeOff: Int = if (a.method.insns == null) 0 else {
+                        val rel = newMethodCodeRel["${a.className}->${a.method.name}$sig"]
+                            ?: return Result.Failed("${a.className}.${a.method.name}$sig 的 code_item 没生成")
+                        codeItemBase + rel
+                    }
+                    addMethodsByClass.getOrPut(a.className) { ArrayList() }
+                        .add(Triple(mi, a.method.accessFlags.toLong(), codeOff))
+                    if (a.method.name == "<init>" || a.method.name == "<clinit>") {
+                        addMethodsCtor.getOrPut(a.className) { HashSet() }.add(mi)
+                    }
+                }
+                // 目标类必须存在（否则改动的 class_data 挂不到任何 class_def 上）
+                //
+                // ⚠️ `cd.classIdx` 是**旧**类型下标（`sec.classDefs` 是 `Sections.read`
+                // 读出来的原始值，没经过 `typeIndexMap` 重映射）。用它去索引
+                // `mergedTypeStringIdx`（新池）会拿到**别的类名** ——
+                // 实测报「要加方法的类 Lt/Host; 在 dex 里不存在」。
+                // 正确做法：`旧 type_idx → 旧 string_idx → 旧字符串表`。
+                fun oldTypeName(oldTypeIdx: Int): String =
+                    oldStrings[sec.typeDescriptorIndices[oldTypeIdx]]
+                val existingClassNames = sec.classDefs.map { cd ->
+                    oldTypeName(cd.classIdx)
+                }.toSet()
+                addMethodsByClass.keys.forEach { cn ->
+                    if (cn !in existingClassNames) {
+                        return Result.Failed("要加方法的类 $cn 在 dex 里不存在（addMethods 的类名写错了？）")
+                    }
+                }
+            }
+
             sec.classDefs.forEach { cd ->
                 val old = cd.classDataOff
                 if (old == 0L) return@forEach
                 val oldOff = old.toInt()
                 if (newClassDataOffsets.containsKey(oldOff)) return@forEach
-                val rewritten = ClassDataRemapper.remap(dexBytes, oldOff, remapMaps)
+                // 这个类有要追加的方法吗？（按类名匹配，同上：用**旧**下标取名字）
+                val clsName = oldStrings[sec.typeDescriptorIndices[cd.classIdx]]
+                val extra = addMethodsByClass[clsName]
+                val ctors = addMethodsCtor[clsName]
+                // direct = static / private / 构造器；其余进 virtual
+                // （与 11c-2「新建类的方法」同一判据，别两处不一致）
+                val extraDirect = ArrayList<Triple<Int, Long, Long>>()
+                val extraVirtual = ArrayList<Triple<Int, Long, Long>>()
+                extra?.forEach { (mi, flags, co) ->
+                    val isStatic = (flags and 0x8L) != 0L
+                    val isPrivate = (flags and 0x2L) != 0L
+                    val isCtor = ctors?.contains(mi) == true
+                    if (isStatic || isPrivate || isCtor) extraDirect += Triple(mi, flags, co.toLong())
+                    else extraVirtual += Triple(mi, flags, co.toLong())
+                }
+                val rewritten = ClassDataRemapper.remap(
+                    dexBytes, oldOff, remapMaps,
+                    extraDirect = extraDirect, extraVirtual = extraVirtual,
+                )
                 // ⚠️ class_data_item 也是 **1 字节对齐**，不能 align(4)：
                 // 填充字节会被 ART 当成下一个 class_data 的内容。
                 newClassDataOffsets[oldOff] = classDataBuf.position
@@ -1941,8 +2100,24 @@ internal object PoolInjector {
                 DexSectionLayout.Section(DexFormat.TYPE_ANNOTATION_SET_REF_LIST, annotationSetRefCount, annotationSetRefBuf.size) { t -> t.bytes(annotationSetRefBuf.raw(), 0, annotationSetRefBuf.size) },
                 DexSectionLayout.Section(DexFormat.TYPE_ANNOTATIONS_DIRECTORY_ITEM, newAnnotationsOffsets.size, annotationDirBuf.size) { t -> t.bytes(annotationDirBuf.raw(), 0, annotationDirBuf.size) },
                 DexSectionLayout.Section(DexFormat.TYPE_DEBUG_INFO_ITEM, debugInfoCache.size, debugInfoBuf.size) { t -> t.bytes(debugInfoBuf.raw(), 0, debugInfoBuf.size) },
-                DexSectionLayout.Section(DexFormat.TYPE_CODE_ITEM, codeItemsToBuild.size, codeItemBuf.size) { t -> t.bytes(codeItemBuf.raw(), 0, codeItemBuf.size) },
-                DexSectionLayout.Section(DexFormat.TYPE_CLASS_DATA_ITEM, newClassDataOffsets.size, classDataBuf.size) { t -> t.bytes(classDataBuf.raw(), 0, classDataBuf.size) },
+                // ⚠️ **新造**的 code_item（新建类的方法 + 往已有类加的方法）也要算进 count。
+                // 原先只写 `codeItemsToBuild.size`（= 重建的旧 code_item 数）——
+                // map 的 count 比实际少 → ART 校验器 `CheckIntraSection` 遍历时
+                // 发现段的实际长度与声明不符 → 拒收。
+                // 这类错 **dexlib2 读不出来**（它能解析），只有 ART / 严格解析器才报。
+                //
+                // 实测：`DexClassBuilder` 自 0.1.2 起就有这个缺陷（新建 1 个方法体 →
+                // map 的 code_item 计数少 1）。`MapCountConsistencyTest` 补了两条断言。
+                DexSectionLayout.Section(
+                    DexFormat.TYPE_CODE_ITEM,
+                    codeItemsToBuild.size + newMethodCodeRel.size,
+                    codeItemBuf.size,
+                ) { t -> t.bytes(codeItemBuf.raw(), 0, codeItemBuf.size) },
+                DexSectionLayout.Section(
+                    DexFormat.TYPE_CLASS_DATA_ITEM,
+                    newClassDataOffsets.size + newClassDataRel.size,
+                    classDataBuf.size,
+                ) { t -> t.bytes(classDataBuf.raw(), 0, classDataBuf.size) },
             )
 
             val laid = DexSectionLayout.layout(DexFormat.HEADER_SIZE, dexBytes, sections)
@@ -2443,6 +2618,19 @@ internal object PoolInjector {
                         if (cnt > 0) max = maxOf(max, start + cnt - 1)
                     }
                 }
+                // ⚠️ AA|op 形态（11x / 21t / 21s / 21c / 31i / 31t / **31c** / 51l）：
+                // 寄存器号就是 `hi`（8 位）。
+                //
+                // 【漏掉这条的代价很高】`const-string v0, "nc"` 是 31c（opcode 0x1a），
+                // 宽度 `w == 2` —— 原先**走不进**下面的 `w == 1` 分支 → max 恒 -1 →
+                // `registers_size = 0`，而指令里明明用了 v0。
+                // 产物 **dex 合法、dexlib2 能读**，只有 ART 校验器报
+                // `registers_size 0`（实测在真实 dex 上才发现，合成 dex 没暴露）。
+                //
+                // 判据用 dexlib2 的 `Format`（同 [RegisterRenumber] 的做法）：
+                // 手写 opcode 表容易漏，而 `Format` 是权威的。
+                w == 2 && op in AA_FORMAT_OPS ->
+                    max = maxOf(max, hi)
                 // 常见 1 寄存器形态（12x/11n 等）：粗略取 u0 的低 4 位 + 高 4 位
                 w == 1 -> {
                     val a = (u0 ushr 8) and 0xF
@@ -2454,6 +2642,34 @@ internal object PoolInjector {
             i += w
         }
         return max
+    }
+
+    /**
+     * `w == 2` 且「寄存器号在 `u0` 的 8 位 AA 字段里」的 opcode。
+     *
+     * 用 dexlib2 的 `Opcodes.getOpcodeByValue(op).format` 判 —— 手写 opcode 表
+     * 容易漏（漏掉的后果见 [highestRegisterUsed] 里 31c 那段）。
+     *
+     * ⚠️ 只用**默认 Opcodes**（api 20）来判格式：这些形态（11x/21t/21s/21c/31i/
+     * 31t/31c/51l）自 dex 035 就存在、跨版本没变过，不需要按 dex 版本取。
+     */
+    private val AA_FORMAT_OPS by lazy {
+        val ops = com.android.tools.smali.dexlib2.Opcodes.getDefault()
+        val wanted = setOf(
+            com.android.tools.smali.dexlib2.Format.Format11x,
+            com.android.tools.smali.dexlib2.Format.Format21t,
+            com.android.tools.smali.dexlib2.Format.Format21s,
+            com.android.tools.smali.dexlib2.Format.Format21ih,
+            com.android.tools.smali.dexlib2.Format.Format21lh,
+            com.android.tools.smali.dexlib2.Format.Format21c,
+            com.android.tools.smali.dexlib2.Format.Format31i,
+            com.android.tools.smali.dexlib2.Format.Format31t,
+            com.android.tools.smali.dexlib2.Format.Format31c,
+            com.android.tools.smali.dexlib2.Format.Format51l,
+        )
+        (0..0xFF).filterTo(HashSet()) { v ->
+            ops.getOpcodeByValue(v)?.format in wanted
+        }
     }
 
     private fun buildShorty(returnType: String, params: List<String>): String =
