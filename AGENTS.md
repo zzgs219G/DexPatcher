@@ -205,7 +205,7 @@ dex 文件被 ART 校验，违反以下任一条**产物能被 dexlib2 读、结
 | `FastInjector.tryInjectLoadLibrary` | ✅ 0.1.5（第①层的公开入口） |
 | try/catch 支持 | ✅ 0.1.5（`insertBeforeReturn` 与头插都按指令序号平移 try 区间） |
 | `insertBeforeReturn` 真实 dex 验证 | ✅ 已验（8 个 try 的 `xiApplication.onCreate`，1.24s） |
-| **artifact-pipeline 接字节层** | ❌ **没改 `protect.sh`**（4 层手工链已全通，见待办 §1.1/§3） |
+| **artifact-pipeline 接字节层** | ✅ 已接（`4cf43f2` + 后续修复）：STEP5 走字节层，CI 端到端已跑通 |
 | L0/L1/L2 分级增量（架构文档 §3.3） | ❌ 只设计，没实现；现在跑的是 `PoolInjector` 全段重排 |
-| jian_box 升 0.1.5 | ❌ 还钉在 0.1.1 |
+| jian_box 升 0.1.7 | ❌ 还钉在 0.1.1 |
 | GitHub Packages 发布 | ❌ workflow 已配，缺 `write:packages` token |
