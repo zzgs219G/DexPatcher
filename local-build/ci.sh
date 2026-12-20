@@ -89,8 +89,11 @@ verify)
     [ -f "$POM" ] || { echo "❌ 没产出 pom：$POM"; exit 1; }
     deps=$(grep -o '<artifactId>[^<]*</artifactId>' "$POM" | sed 's|</\?artifactId>||g' | tail -n +2 | sort -u)
     echo "$deps" | sed 's/^/    · /'
+    # 用「前缀匹配」而不是 `grep -qx` 精确匹配：kotlin 的 stdlib 会有
+    # kotlin-stdlib / kotlin-stdlib-jdk8 / kotlin-stdlib-common 等变体，
+    # 精确匹配一旦插件把它们拆出来就会误报（review 提醒过）。
     for want in smali-dexlib2 kotlin-stdlib; do
-        printf '%s\n' "$deps" | grep -qx "$want" || { echo "❌ pom 里缺依赖 $want"; exit 1; }
+        printf '%s\n' "$deps" | grep -q "^$want" || { echo "❌ pom 里缺依赖 $want"; exit 1; }
     done
     echo "  ✅ 依赖清单一致"
 

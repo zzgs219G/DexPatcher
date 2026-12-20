@@ -60,7 +60,24 @@ internal object DebugInfoRemapper {
      *
      * @return 新的字节；调用方追加到文件末尾并更新 `code_item.debug_info_off`
      */
-    fun remap(data: ByteArray, offset: Int, maps: EncodedValueRemapper.Maps): ByteArray {
+    fun remap(
+        data: ByteArray,
+        offset: Int,
+        maps: EncodedValueRemapper.Maps,
+        /**
+         * 把状态机里所有「指令地址」整体后移多少个 16 位字。
+         *
+         * 【为什么需要】注入点在最前面：原方法前面插了 N 条指令后，
+         * 原第 k 条指令变成了第 k+N 条。debug_info 里的 `addr` 是**指令序号**，
+         * 不平移的话行号会整体前移 N 条 —— 崩溃栈指到别的行上，
+         * 这比「没有行号」更容易误导（它会说谎）。
+         *
+         * 做法：在状态机最前面插一条 `DBG_ADVANCE_PC(delta)`。
+         * 状态机的地址是累加的、初值 0，加这一条就等于把后续所有地址抬到 N。
+         * 不需要逐条改 `addr_diff`。
+         */
+        addressDelta: Int = 0,
+    ): ByteArray {
         require(offset > 0 && offset < data.size) { "debug_info_off 越界：$offset" }
         var p = offset
 
@@ -79,6 +96,12 @@ internal object DebugInfoRemapper {
             val (raw, n) = Leb128.readUleb128(data, p)
             p += n
             writeMappedUleb128p1(out, raw, maps.stringMap)
+        }
+
+        // 地址平移：一条 ADVANCE_PC 就够了（见参数注释）
+        if (addressDelta > 0) {
+            out += DBG_ADVANCE_PC.toByte()
+            Leb128.writeUleb128(out, addressDelta.toLong())
         }
 
         // 状态机

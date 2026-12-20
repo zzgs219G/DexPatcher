@@ -4,6 +4,13 @@ import java.security.MessageDigest
 import java.util.zip.Adler32
 
 /**
+ * ⚠️ **已废弃（见 [replaceCode] 的 `@Deprecated`）。** 本文件描述的「原文件末尾追加」
+ * 写法违反 ART 的四条布局约束，产物会被拒收；仓库内 0 调用。
+ * 实际生效的写入路径是 [PoolInjector.addMethodRefs]（全段重排 + 池注入）。
+ * 保留本文件只为「历史对照」，不要在新代码里用。
+ *
+ * ---
+ *
  * **增量 dex 写入器**：只改必须改的字节，其余原样拷贝。
  *
  * ## 为什么要有它
@@ -95,8 +102,25 @@ object DexPatcher {
     /**
      * 执行一次增量替换。
      *
+     * ⚠️ **已废弃，不要再用。** 它「原文件末尾追加新 code_item + class_data_item」
+     * 的写法违反 ART 的四条布局约束（`CheckMap` 的 offset 严格递增、
+     * `CheckIntraSection` 的物理顺序、`CheckPadding` 的段间零填充、
+     * 同 type 必须连续），产物会被 ART 拒收。
+     * 而且仓库内已无调用者 —— 实际生效的写入路径是 [PoolInjector.addMethodRefs]
+     * （池注入 + 全段重排）。详见 `架构文档.md` §2.1 / P0-1。
+     *
+     * 仅保留给「历史记录 / 对照实验」，新代码请走：
+     * ```
+     * PoolInjector.addMethodRefs(...)     或     DexCallInjector.inject(...)
+     * ```
+     *
      * @param dexBytes 原始 dex
      */
+    @Deprecated(
+        "违反 ART 布局约束（map 递增 / 物理顺序 / 零填充 / 同 type 连续），产物会被 ART 拒收；" +
+            "请改用 PoolInjector.addMethodRefs() 或 DexCallInjector.inject()",
+        level = DeprecationLevel.WARNING,
+    )
     fun replaceCode(dexBytes: ByteArray, req: ReplaceCodeRequest): Outcome {
         val src = DexBuffer(dexBytes)
         val guard = runCatching { validateHeader(src) }
@@ -147,9 +171,22 @@ object DexPatcher {
 
         // outs_size 必须 >= 本次调用的参数寄存器数，否则校验器会拒绝
         // （调用时会在 caller 的 outs 区里临时分配实参寄存器）
-        val outsNeeded = maxOf(oldOuts, req.prefixInsns?.let { estimateOuts(it) } ?: 0)
+        //
+        // ⚠️ 必须同时看 `newInsns` 与 `prefixInsns`：整段替换打桩时
+        // `prefixInsns` 为 null、`newInsns` 非 null，只看前者会漏算。
+        val insnsToScan = req.prefixInsns ?: req.newInsns
+        val outsNeeded = maxOf(oldOuts, insnsToScan?.let { estimateOuts(it) } ?: 0)
 
-        val newCode = CodeItemBuilder.build(oldRegs, oldIns, outsNeeded, newInsns)
+        // ⚠️ `debugInfoOff` 必须原样保留（见 [CodeItemBuilder.build] 的注释）：
+        // 不传（默认 0）会让这个方法的行号 / 局部变量表直接丢，
+        // 崩溃栈里全是 Unknown Source。
+        // 这里不做指令偏移平移 —— 注入点在最前面，原 debug 条目里的 addr
+        // 仍然指向原指令序号，会偏 prefix 那么多条。这是已知限制（架构文档 P0-6），
+        // 属于「debug 信息整体失准」，比「整项丢弃」可逆。
+        val oldDebugInfoOff = src.u32(oldCodeOffInt + DexFormat.CI_DEBUG_INFO_OFF)
+
+        val newCode =
+            CodeItemBuilder.build(oldRegs, oldIns, outsNeeded, newInsns, oldDebugInfoOff)
 
         // ── 5. 开始拼接新文件 ──
         return try {
@@ -290,7 +327,15 @@ object DexPatcher {
      *
      * 计数是 +1（本次只追加了一个新 code_item 和一个新 class_data_item）。
      * `map_off` 本身指向的位置不变（map_list 仍在原处，我们只改其中 size 字段）。
+     *
+     * ⚠️ 本文件整体已废弃（见 [replaceCode] 的 `@Deprecated`）。这个方法曾经被
+     * [PoolInjector] 用来做「方法是否已在池里」的幂等判断，现已改为在重排后的
+     * 池里直接比对（见 `PoolInjector` 的 `remappedMethods.indexOfFirst`）。
      */
+    @Deprecated(
+        "随 DexPatcher 一起废弃；PoolInjector 已改成在重排后的池里直接比对三元组",
+        level = DeprecationLevel.WARNING,
+    )
     fun resolveMethodIndex(
         dexBytes: ByteArray,
         ownerType: String,
@@ -547,30 +592,7 @@ object DexPatcher {
      * `0x73` 与 `0x79` 是未使用。第一版把 0x74..0x78 也算成了 35c、
      * 又把 0x73/0x79 当成 3rc——那样算出来的 outs_size 会是错的。
      */
-    private fun estimateOuts(insns: ShortArray): Int {
-        var max = 0
-        var i = 0
-        while (i < insns.size) {
-            val unit = insns[i].toInt() and 0xFFFF
-            val op = unit and 0xFF
-            when {
-                // 35c：A 是寄存器个数（低 4 位在 unit0 的 bit12..15）
-                op in 0x6E..0x72 -> {
-                    val count = (unit ushr 12) and 0xF
-                    if (count > max) max = count
-                    i += 3
-                }
-                // 3rc：AA 是寄存器个数（unit0 的 bit8..15）
-                op in 0x74..0x78 -> {
-                    val count = (unit ushr 8) and 0xFF
-                    if (count > max) max = count
-                    i += 3
-                }
-                else -> i += InstructionEncoder.width(unit)
-            }
-        }
-        return max
-    }
+    private fun estimateOuts(insns: ShortArray): Int = InstructionEncoder.requiredOuts(insns)
 
     /** 一条指令占几个 16 位字。委托给 [InstructionEncoder]，避免两套宽度表漂移。 */
     private fun instructionWidth(unit: Int): Int = InstructionEncoder.width(unit)
