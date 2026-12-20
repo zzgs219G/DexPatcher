@@ -53,9 +53,19 @@ internal object TryBlockRemapper {
      * @param data 原 dex
      * @param codeOff 该 code_item 的偏移
      * @param typeMap 旧 type_idx → 新 type_idx
+     * @param addrMap 旧**指令序号** → 新指令序号。默认 null = 原样保留。
+     *                用于 `insertBeforeReturn`（在每条 return 前插指令后，
+     *                try 的 start_addr / insn_count、handler 的 addr 都要跟着挪）。
+     *                ⚠️ 它必须单调：`insn_count` 是用 `map(end) - map(start)` 算的
+     *                （不是逐字平移），否则 try 区间会把插进去的指令漏在外面。
      * @return 重写后的 (try_item 数组字节, handler_list 字节)；无 try 时返回 null
      */
-    fun remap(data: ByteArray, codeOff: Int, typeMap: IntArray): Result? {
+    fun remap(
+        data: ByteArray,
+        codeOff: Int,
+        typeMap: IntArray,
+        addrMap: ((Int) -> Int)? = null,
+    ): Result? {
         val buf = DexBuffer(data)
         val triesSize = buf.u16(codeOff + DexFormat.CI_TRIES_SIZE)
         if (triesSize == 0) return null
@@ -71,7 +81,7 @@ internal object TryBlockRemapper {
         if (handlersStart > data.size) return null
 
         // 先重写 handler_list，记下「旧 handler_off → 新 handler_off」
-        val (newHandlerBytes, handlerOffsetMap) = rewriteHandlers(data, handlersStart, typeMap)
+        val (newHandlerBytes, handlerOffsetMap) = rewriteHandlers(data, handlersStart, typeMap, addrMap)
 
         // 再重写 try_item 数组（替换 handler_off）
         val out = GrowableBuffer(triesSize * 8)
@@ -83,8 +93,15 @@ internal object TryBlockRemapper {
             val startAddr = buf.u32AsInt(o, "start_addr")
             val insnCount = buf.u16(o + 4)
             val oldHandlerOff = buf.u16(o + 6)
-            out.u32(startAddr.toLong())
-            out.u16(insnCount)
+            // ⚠️ insn_count 必须按「新的两个端点」重算：只把 start 挪过去、
+            // count 保持原值的话，try 的覆盖范围会**少掉**插进去的那些指令
+            // （插进去的 invoke 抛出时不会被这个 catch 接住）。
+            val newStart = addrMap?.invoke(startAddr) ?: startAddr
+            val newEnd = addrMap?.invoke(startAddr + insnCount) ?: (startAddr + insnCount)
+            val newCount = newEnd - newStart
+            require(newCount >= 0) { "try 区间重映射后为负：$newStart..$newEnd" }
+            out.u32(newStart.toLong())
+            out.u16(newCount)
             val newOff = handlerOffsetMap[oldHandlerOff] ?: oldHandlerOff
             require(newOff <= 0xFFFF) { "handler_off 超出 u16：$newOff" }
             out.u16(newOff)
@@ -109,6 +126,7 @@ internal object TryBlockRemapper {
         data: ByteArray,
         listStart: Int,
         typeMap: IntArray,
+        addrMap: ((Int) -> Int)? = null,
     ): Pair<ByteArray, Map<Int, Int>> {
         var p = listStart
         val (count, n0) = Leb128.readUleb128(data, p)
@@ -139,13 +157,13 @@ internal object TryBlockRemapper {
 
                 val (addr, n3) = Leb128.readUleb128(data, p)
                 p += n3
-                Leb128.writeUleb128(out, addr)
+                Leb128.writeUleb128(out, (addrMap?.invoke(addr.toInt()) ?: addr.toInt()).toLong())
             }
             // size <= 0 表示带 catch_all
             if (rawSize <= 0) {
                 val (addr, n4) = Leb128.readUleb128(data, p)
                 p += n4
-                Leb128.writeUleb128(out, addr)
+                Leb128.writeUleb128(out, (addrMap?.invoke(addr.toInt()) ?: addr.toInt()).toLong())
             }
         }
         return out.toByteArray() to offsetMap

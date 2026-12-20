@@ -457,4 +457,45 @@ class InjectionRegressionTest {
         // checksum / signature 必须重算过（dexlib2 会校验 checksum）
         assertTrue("文件太小不像 dex", out.size > DexFormat.HEADER_SIZE)
     }
+
+    /**
+     * **带 try/catch 的方法做头插**：try 区间必须跟着平移。
+     *
+     * 2026-12-20：原先 `FastInjector.tryInject` 遇 try 就 `NotApplicable`
+     * （注释写「带 try/catch 的方法需要重算 try_item 偏移」）。
+     * 真实 dex 上那条路走不通 —— `xiApplication.onCreate`（第①层注入点）
+     * 实测带 8 个 try。
+     *
+     * 判据：try 的 `start_addr` 与 `insn_count` 都 +3（35c 一条 = 3 字），
+     * catch 处理器地址也 +3。
+     */
+    @Test
+    fun `带 try 的方法做头插时 try 区间跟着平移`() {
+        val dex = SynthDex.hostTryWithReturn()
+        val before = SynthDex.parse(dex).classes.first { it.type == "Lt/Host;" }
+            .methods.first { it.name == "run" }.implementation!!
+            .tryBlocks.toList()
+        assertEquals("前置：1 个 try 块", 1, before.size)
+        assertEquals("前置：start 0", 0, before[0].startCodeAddress)
+        assertEquals("前置：count 4", 4, before[0].codeUnitCount)
+
+        val spec = DexCallInjector.Spec(
+            "Lt/Host;", "run", "()V",
+            SmaliCallParser.parseAll("invoke-static {}, Lt/Ext;->a()V").first,
+        )
+        val r = FastInjector.tryInject(dex, spec)
+        assertTrue("带 try 也应能注入成功，实际：$r", r is FastInjector.Result.Injected)
+        val out = (r as FastInjector.Result.Injected).dex
+
+        val after = SynthDex.parse(out).classes.first { it.type == "Lt/Host;" }
+            .methods.first { it.name == "run" }.implementation!!
+        val tries = after.tryBlocks.toList()
+        assertEquals("try 块数不变", 1, tries.size)
+        assertEquals("start_addr 0 → 3（头插 3 字）", 3, tries[0].startCodeAddress)
+        assertEquals("insn_count 不变（起点和终点同平移）", 4, tries[0].codeUnitCount)
+        assertEquals(
+            "catch 处理器地址 5 → 8",
+            8, tries[0].exceptionHandlers.first().handlerCodeAddress,
+        )
+    }
 }

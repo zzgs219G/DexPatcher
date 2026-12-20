@@ -6,11 +6,15 @@ import com.android.tools.smali.dexlib2.iface.debug.DebugItem
 import com.android.tools.smali.dexlib2.iface.instruction.Instruction
 import com.android.tools.smali.dexlib2.immutable.ImmutableClassDef
 import com.android.tools.smali.dexlib2.immutable.ImmutableDexFile
+import com.android.tools.smali.dexlib2.immutable.ImmutableExceptionHandler
 import com.android.tools.smali.dexlib2.immutable.ImmutableMethod
 import com.android.tools.smali.dexlib2.immutable.ImmutableMethodImplementation
 import com.android.tools.smali.dexlib2.immutable.ImmutableMethodParameter
+import com.android.tools.smali.dexlib2.immutable.ImmutableTryBlock
 import com.android.tools.smali.dexlib2.immutable.debug.ImmutableLineNumber
 import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction10x
+import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction11x
+import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction21s
 import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction35c
 import com.android.tools.smali.dexlib2.immutable.reference.ImmutableMethodReference
 import com.android.tools.smali.dexlib2.writer.io.MemoryDataStore
@@ -44,11 +48,12 @@ internal object SynthDex {
         insns: List<Instruction> = listOf(ImmutableInstruction10x(Opcode.RETURN_VOID)),
         debug: List<DebugItem>? = null,
         accessFlags: Int = 0x1,
+        tryBlocks: List<ImmutableTryBlock>? = null,
     ): ImmutableMethod = ImmutableMethod(
         owner, name,
         params.map { ImmutableMethodParameter(it, null, null) },
         ret, accessFlags, null, null,
-        ImmutableMethodImplementation(registers, insns, null, debug),
+        ImmutableMethodImplementation(registers, insns, tryBlocks, debug),
     )
 
     /**
@@ -98,8 +103,94 @@ internal object SynthDex {
         )
     )
 
+    /**
+     * `run()` 里有一条**操作数低字节恰好是 `0x0e`** 的指令（`const/16 v0, 0xe`）
+     * + 一条真的 `return-void`。
+     *
+     * 用途：测 `insertBeforeReturn` 必须**按指令边界**扫 return-void。
+     * 首版按 word 扫低字节 0x0e → 会在 `const/16` 的**字面量字**前面误插 3 个字，
+     * 把整条指令切成两半（dex 合法、dexlib2 能读，**只有运行时才炸**）。
+     */
+    fun hostReturnWith0eOperand(): ByteArray = build(
+        listOf(
+            method("Lt/Host;", "helper"),
+            method(
+                "Lt/Host;", "run", registers = 4,
+                insns = listOf(
+                    ImmutableInstruction21s(Opcode.CONST_16, 0, 0x0e),
+                    ImmutableInstruction10x(Opcode.RETURN_VOID),
+                ),
+                debug = null,
+            ),
+        )
+    )
+
+    /** `run()` 里**没有** return-void（只有一条 throw）→ 没有可插点。 */
+    fun hostNoReturn(): ByteArray = build(
+        listOf(
+            method("Lt/Host;", "helper"),
+            method(
+                "Lt/Host;", "run", registers = 4,
+                insns = listOf(
+                    ImmutableInstruction11x(Opcode.THROW, 0),
+                ),
+                debug = null,
+            ),
+        )
+    )
+
+    /**
+     * `run()` **带 try/catch 且 try 区间里包含 return-void**。
+     *
+     * 用途：测 `insertBeforeReturn` 的 try 重映射 —— 插入后 try 的
+     * `start_addr` / `insn_count` 必须跟着挪，否则 catch 覆盖的指令区间会漂。
+     *
+     * 布局（registers=4）：
+     * ```
+     * 0  try_start:
+     *    invoke-static {}        ← 3 字 (0,1,2)
+     *    return-void             ← 3 字（1 条）
+     *    try_end
+     * 5  catch 处理器: return-void  ← 也是 return-void（会被插入！）
+     * ```
+     * 所以**两个** return-void 都在 try 覆盖范围内/之后，插入后
+     * try 的 `insn_count` 必须从 4 变成 7（+3 字）。
+     */
+    fun hostTryWithReturn(): ByteArray = build(
+        listOf(
+            method("Lt/Host;", "helper"),
+            method(
+                "Lt/Host;", "run", registers = 4,
+                insns = listOf(
+                    invokeStatic("Lt/Host;", "helper"),        // 3 字 @0
+                    ImmutableInstruction10x(Opcode.RETURN_VOID),  // 1 字 @3
+                    ImmutableInstruction10x(Opcode.NOP),       // 1 字 @4
+                    ImmutableInstruction10x(Opcode.RETURN_VOID),  // 1 字 @5（catch 块）
+                ),
+                debug = null,
+                tryBlocks = listOf(
+                    ImmutableTryBlock(0, 4, listOf(
+                        ImmutableExceptionHandler("Ljava/lang/Exception;", 5)
+                    ))
+                ),
+            ),
+        )
+    )
+
     /** 只含 `helper()` 的极简 dex（没有可注入的目标方法，测「方法不存在」的分支）。 */
     fun hostOnlyHelper(): ByteArray = build(listOf(method("Lt/Host;", "helper")))
+
+    /**
+     * `run()` 只有 **1 个寄存器**（实例方法的 `this`，`ins_size=1`）→
+     * **没有局部寄存器**。测 `tryInjectLoadLibrary` 的「插 `const-string v0`
+     * 会覆盖参数」拒绝分支（同 `inject-loadlib.py` 的 `no-local-register`）。
+     */
+    fun hostNoLocalRegisters(): ByteArray = build(
+        listOf(
+            method("Lt/Host;", "helper"),
+            method("Lt/Host;", "run", registers = 1),
+        )
+    )
 
     private fun build(methods: List<ImmutableMethod>): ByteArray {
         val cls = ImmutableClassDef(

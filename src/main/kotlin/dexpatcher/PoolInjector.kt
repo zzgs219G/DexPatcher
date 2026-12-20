@@ -213,6 +213,26 @@ internal object PoolInjector {
         val beforeReturnMethodIdxWord: Int = -1,
         /** 该 method_idx 对应 [refs] 里的第几个 */
         val beforeReturnMethodRef: Int = 0,
+
+        /**
+         * `newInsns` 里哪些字是 `string_idx`（`const-string` / `const-string/jumbo`
+         * 的池下标位置），与 [stringIdxRefs] 一一对应。
+         *
+         * 用途：artifact-pipeline 的**第①层**（`inject-loadlib.py`）要往
+         * `<clinit>` / `onCreate` 头部插这两行：
+         * ```
+         * const-string v0, "nc"
+         * invoke-static {v0}, Ljava/lang/System;->loadLibrary(Ljava/lang/String;)V
+         * ```
+         * 那句 `const-string` 的 string_idx 在池重排后会变，必须回填
+         * （否则它指向另一个字符串 → `loadLibrary(别的东西)`，dex 合法但 so 不加载）。
+         *
+         * ⚠️ 只用于 `newInsns`（方法头插）——`insertBeforeReturn` 路径不支持
+         * （那里还要做寄存器重编号，插进去的寄存器编号规则不同，见该字段 KDoc）。
+         */
+        val newInsnsStringIdxWords: List<Int>? = null,
+        /** 与 [newInsnsStringIdxWords] 一一对应：每个 string_idx 字引用 `strings` 的下标 */
+        val newInsnsStringIdxRefs: List<Int>? = null,
     )
 
     /** 一次注入里需要登记的**全部**方法引用（`methodIdxWords[i]` 对应 `refs[i]`）。 */
@@ -222,6 +242,11 @@ internal object PoolInjector {
         insnPatch: InsnPatch? = null,
         /** 每个阶段完成时回调一次阶段名（如 `5-types`），用于让 UI 的实时状态行动起来 */
         onStage: ((String) -> Unit)? = null,
+        /**
+         * [InsnPatch.newInsnsStringIdxRefs] 引用的字符串（下标指的是这个列表）。
+         * 它们会被加进 `string_ids`，池重排后按新下标回填。
+         */
+        strings: List<String> = emptyList(),
     ): Result {
         if (refs.isEmpty()) {
             return Result.Failed("没有要登记的方法引用")
@@ -253,8 +278,35 @@ internal object PoolInjector {
                         "回填会把下标写错位置"
                 )
             }
+            // string_idx 回填：字数与引用数必须等长，下标不能越界
+            val sWords = insnPatch.newInsnsStringIdxWords
+            if (sWords != null) {
+                if (useBeforeReturn) {
+                    return Result.Failed(
+                        "newInsnsStringIdxWords 只支持 newInsns 头插；" +
+                            "insertBeforeReturn 路径不支持 string_idx 回填"
+                    )
+                }
+                val sRefs = insnPatch.newInsnsStringIdxRefs
+                if (sRefs == null || sRefs.size != sWords.size) {
+                    return Result.Failed(
+                        "newInsnsStringIdxWords(${sWords.size} 个) 与 " +
+                            "newInsnsStringIdxRefs(${sRefs?.size} 个) 不一一对应"
+                    )
+                }
+                sWords.forEachIndexed { i, w ->
+                    if (w !in insnPatch.newInsns.indices) {
+                        return Result.Failed("newInsnsStringIdxWords[$i]=$w 越界（newInsns=${insnPatch.newInsns.size}）")
+                    }
+                    if (sRefs[i] !in strings.indices) {
+                        return Result.Failed(
+                            "newInsnsStringIdxRefs[$i]=${sRefs[i]} 越界（strings=${strings.size}）"
+                        )
+                    }
+                }
+            }
         }
-        return addMethodRefsImpl(dexBytes, refs, insnPatch, onStage)
+        return addMethodRefsImpl(dexBytes, refs, insnPatch, onStage, strings = strings)
     }
 
     /** 单条引用 + 可选指令注入的便捷入口（等价于 `addMethodRefs(dex, listOf(ref), patch)`）。 */
@@ -857,6 +909,26 @@ internal object PoolInjector {
                 if (d != 0) dbgRefCount[d] = (dbgRefCount[d] ?: 0) + 1
             }
 
+            // ── insertBeforeReturn 模式下要**丢弃**目标方法的 debug_info ──
+            //
+            // 【为什么不能保留】debug_info 里的 addr 是**指令序号**。往每个
+            // return-void 前插指令是「多点插入」—— 每处的平移量不同，
+            // 而且插入点要靠解码指令流才知道，不是单一 delta
+            // （`DebugInfoRemapper` 只支持整段 +N 一种，那是方法头插的场景）。
+            //
+            // 只保留行号会让崩溃栈指到别的行上 —— **说谎比没有更糟**，
+            // 所以把**这个方法的** `debug_info_off` 写成 0。
+            //
+            // ⚠️ 2026-12-20 实测：`apktool d -r -s`（不反汇编）时
+            // `--no-debug-info` **不生效** —— 样本 dex 仍有 887 个 debug_info，
+            // `xiApplication.onCreate` 带 502 个 debug item。
+            // 原先「artifact-pipeline 解包没有 debug_info」的假设只在 `-r` 成立。
+            //
+            // ⚠️⚠️ debug_info 在真实 dex 里**高度共用**（实测同一份被 17/33/22 个
+            // 方法引用）—— 所以**不能**把它从段里删掉（那会让别的方法指向不存在的项），
+            // 只能「这个 code_item 不再指向它」。别的引用者照常重写、照常有行号。
+            val dropDbgTarget = insnPatch?.insertBeforeReturn != null && patchCodeOffForDbg >= 0
+
             codeItemsToBuild.forEach { co ->
                 if (co + DexFormat.CI_INSNS > dexBytes.size) return@forEach
                 val dbgOff = src.u32AsInt(co + DexFormat.CI_DEBUG_INFO_OFF, "dbg")
@@ -919,11 +991,16 @@ internal object PoolInjector {
                         "${insnPatch.methodName}${insnPatch.methodSig}"
                 )
                 if (DexPatcher.hasTryBlocks(dexBytes, header.codeOff)) {
-                    // 带 try 的方法要重算所有 try 项的指令偏移，本路径不做
-                    return Result.Failed(
-                        "${insnPatch.methodName} 带 try/catch 块，当前注入路径不支持；" +
-                            "请改用全量重写"
-                    )
+                    // 带 try 的方法要重算 try 项的指令偏移 —— 两条路径现在都支持：
+                    // · `insertBeforeReturn`：beforeRet 分支里构造 addrMap（多点，逐段）
+                    // · `newInsns` 头插：下面重建 tries 时按单一 delta `prefix.size` 平移
+                    // 保留这个分支只是为了让「那两条都没走」的情形（理论不存在）有兜底。
+                    if (insnPatch.insertBeforeReturn == null && insnPatch.newInsns.isEmpty()) {
+                        return Result.Failed(
+                            "${insnPatch.methodName} 带 try/catch 块，当前注入路径不支持；" +
+                                "请改用全量重写"
+                        )
+                    }
                 }
                 header.codeOff
             } else -1
@@ -990,7 +1067,13 @@ internal object PoolInjector {
                 // 回填时看到 0 就跳过，那第一项永远填不进去，成为孤儿项——
                 // ART 顺序遍历 debug_info 段时整体错位，报
                 // `Bad index for debug_info_item parameter_name: 3486 >= 735`。
-                val newDbg = if (oldDbg != 0) {
+                val newDbg = if (oldDbg != 0 && co == patchCodeOffForDbg && dropDbgTarget) {
+                    // insertBeforeReturn 的多点插入：这个方法的 debug_info 被丢弃
+                    // （见上面 dropDbgTarget 的说明）。0 = 无 debug_info。
+                    // ⚠️ 只丢**这个 code_item** 的指针，段里那份照常重写
+                    // （别的共用者还要用它）。
+                    0
+                } else if (oldDbg != 0) {
                     val rel = debugInfoCache[oldDbg]
                         ?: return Result.Failed(
                             "code_item@$co 的 debug_info@$oldDbg 没有重写结果"
@@ -1023,16 +1106,9 @@ internal object PoolInjector {
                 // 原指令里所有参数区寄存器号 +1 —— 见 RegisterRenumber 的 KDoc。
                 val beforeRet = if (isPatchTarget) insnPatch!!.insertBeforeReturn else null
                 if (beforeRet != null) {
-                    // ⚠️ 带 debug_info 的方法拒绝：debug_info 的 addr 是**指令序号**，
-                    // 多点插入要按插入点分段平移（不是单一 delta）。本实现不做。
-                    // artifact-pipeline 的 dex 是 --no-debug-info 解的（实测无该段），
-                    // 所以这条拒绝不会误伤真实流水线；但手工给带 debug 的 dex 用会失败。
-                    if (oldDbg != 0) {
-                        return Result.Failed(
-                            "insertBeforeReturn 不支持带 debug_info 的方法" +
-                                "（debug_info@$oldDbg）：多点插入需分段平移指令序号"
-                        )
-                    }
+                    // ⚠️ debug_info：多点插入没法用单一 delta 平移（见 dropDbgTarget）。
+                    // 这个 code_item 的 debug_info_off 已在上面写成 0（丢掉行号）。
+                    // 段里那份照常重写 —— 别的共用者还要用它。
                     if (prefix != null && prefix.isNotEmpty()) {
                         return Result.Failed("newInsns 与 insertBeforeReturn 不能同时给")
                     }
@@ -1053,10 +1129,36 @@ internal object PoolInjector {
                     if (renumberErr != null) return Result.Failed("寄存器重编号失败：$renumberErr")
 
                     // 在每条 return-void 前插入 beforeRet（回填 its method_idx）
+                    //
+                    // ⚠️ 必须**按指令边界**走，不能按 word 扫低字节 0x0e。
+                    // 首版就是按 word 扫的（`if ((ins and 0xFF) == 0x0e)`）——
+                    // 任何一条指令的**操作数**低字节恰好是 0x0e 就会在那里误插
+                    // （比如 method_idx/string_idx 尾数是 0x0e）。
+                    // 那种产物 dex 合法、dexlib2 能读，**只有运行时才炸**
+                    // （指令流中间多塞 3 个字 = 整条指令被切成两半）。
+                    // 本样本两个方法实测 0 处误判（运气），不代表别的 App 也 0 处。
                     val ret = 0x0e   // return-void
+                    val ops = DexOpcodes.forBytes(dexBytes)
                     val built = ArrayList<Short>(oldInsns.size + beforeRet.size * 2)
-                    for (ins in oldInsns) {
-                        if ((ins.toInt() and 0xFF) == ret) {
+                    // 旧指令序号 → 新指令序号（按**字**计，不是按条数）。
+                    // try_item 的 start_addr / insn_count、handler 的 addr 都是
+                    // 指令序号 —— 插入后必须跟着挪，否则 catch 覆盖的区间会漂到
+                    // 别的指令上（那是「dex 合法、**运行时行为全变**」的错）。
+                    val addrMap = IntArray(oldInsns.size + 1)
+                    var ii = 0
+                    while (ii < oldInsns.size) {
+                        val u0 = oldInsns[ii].toInt() and 0xFFFF
+                        val op = u0 and 0xFF
+                        val fmt = ops.getOpcodeByValue(op)?.format
+                            ?: return Result.Failed(
+                                "指令流 @$ii 的 opcode 0x${op.toString(16)} 无法识别"
+                            )
+                        val w = fmt.size / 2
+                        if (w <= 0 || ii + w > oldInsns.size) {
+                            return Result.Failed("指令流 @$ii (${fmt.name}) 宽度异常：$w")
+                        }
+                        addrMap[ii] = built.size
+                        if (op == ret) {
                             for (k in beforeRet.indices) {
                                 var v = beforeRet[k].toInt() and 0xFFFF
                                 if (k == insnPatch!!.beforeReturnMethodIdxWord) {
@@ -1069,7 +1171,16 @@ internal object PoolInjector {
                                 built += v.toShort()
                             }
                         }
-                        built += ins
+                        for (k in 0 until w) built += oldInsns[ii + k]
+                        ii += w
+                    }
+                    addrMap[oldInsns.size] = built.size   // 「末尾之后」这个端点
+                    if (built.size == oldInsns.size) {
+                        val p0 = insnPatch!!
+                        return Result.Failed(
+                            "${p0.classType}.${p0.methodName}" +
+                                "${p0.methodSig} 里没有 return-void（无可插点）"
+                        )
                     }
                     // ⚠️ header 16 字节**已经在上面写过了**（在 beforeRet 分支之前）。
                     // 这里只 patch 两个字段 + 写 insns_size + 指令，绝不能重写整段
@@ -1088,9 +1199,17 @@ internal object PoolInjector {
                     built.forEach { codeItemBuf.u16(it.toInt() and 0xFFFF) }
                     if (triesSize > 0) {
                         if ((built.size and 1) != 0) codeItemBuf.u16(0)
-                        if (r != null) {
-                            codeItemBuf.bytes(r.tries)
-                            codeItemBuf.bytes(r.handlers)
+                        // ⚠️ try 的重映射必须**带 addrMap 重算**（不能用循环外那个
+                        // 没带 addrMap 的 r）：插入后所有指令序号都变了，
+                        // try 的 start_addr / insn_count 与 handler 的 addr 都要跟着挪。
+                        // 不挪的表现：catch 覆盖的区间漂到别的指令上 ——
+                        // dex 合法、dexlib2 能读，**运行时行为全变**。
+                        val r2 = TryBlockRemapper.remap(dexBytes, co, typeIndexMap) { old ->
+                            if (old in addrMap.indices) addrMap[old] else old
+                        }
+                        if (r2 != null) {
+                            codeItemBuf.bytes(r2.tries)
+                            codeItemBuf.bytes(r2.handlers)
                         } else {
                             return Result.Failed("code_item@$co 有 tries 但重映射失败")
                         }
@@ -1116,6 +1235,30 @@ internal object PoolInjector {
                     insnPatch.methodIdxWords.forEachIndexed { i, w ->
                         if (w in 0 until prefix.size) backfill[w] = newMethodIdxByRef[i]
                     }
+                    // const-string / const-string/jumbo 的 string_idx 回填：
+                    // 池重排后字符串下标全变了，不回填就是「loadLibrary(别的字符串)」。
+                    // 与 method_idx 回填共用同一个 backfill 表（字下标互不重叠：
+                    // 35c 的 method_idx 在字 1，const-string 的 string_idx 也在字 1，
+                    // 但那是**两条不同指令**的字，不会撞）。
+                    val sWordsP = insnPatch.newInsnsStringIdxWords
+                    if (sWordsP != null) {
+                        val sRefsP = insnPatch.newInsnsStringIdxRefs
+                            ?: return Result.Failed("newInsnsStringIdxWords 缺 newInsnsStringIdxRefs")
+                        if (sRefsP.size != sWordsP.size) {
+                            return Result.Failed(
+                                "newInsnsStringIdxWords(${sWordsP.size}) 与 " +
+                                    "newInsnsStringIdxRefs(${sRefsP.size}) 不等长"
+                            )
+                        }
+                        sWordsP.forEachIndexed { i, w ->
+                            if (w !in 0 until prefix.size) {
+                                return Result.Failed("newInsnsStringIdxWords[$i]=$w 越界（prefix=${prefix.size}）")
+                            }
+                            val s = strings.getOrNull(sRefsP[i])
+                                ?: return Result.Failed("newInsnsStringIdxRefs[$i]=${sRefsP[i]} 越界（strings=${strings.size}）")
+                            backfill[w] = strIdx(s)
+                        }
+                    }
                     prefix.forEachIndexed { i, w ->
                         val v = backfill[i] ?: w.toInt()
                         codeItemBuf.u16(v and 0xFFFF)
@@ -1128,9 +1271,16 @@ internal object PoolInjector {
                 if (triesSize > 0) {
                     // 奇数条指令后要补 2 字节，tries 区才是 4 对齐
                     if ((totalInsns and 1) != 0) codeItemBuf.u16(0)
-                    if (r != null) {
-                        codeItemBuf.bytes(r.tries)
-                        codeItemBuf.bytes(r.handlers)
+                    // ⚠️ 方法头插了 `prefix.size` 个**字**：所有指令序号都 +prefix.size
+                    // （这是单一 delta —— 头插时的特例）。
+                    // 不平移的表现：try 仍指着原来的指令序号 → catch 覆盖区间漂到
+                    // 别的指令上（`dex` 合法、dexlib2 能读，**只有运行时行为全变**）。
+                    val r2 = if (isPatchTarget && (prefix?.size ?: 0) > 0) {
+                        TryBlockRemapper.remap(dexBytes, co, typeIndexMap) { old -> old + prefix!!.size }
+                    } else r
+                    if (r2 != null) {
+                        codeItemBuf.bytes(r2.tries)
+                        codeItemBuf.bytes(r2.handlers)
                     } else {
                         return Result.Failed("code_item@$co 有 tries 但重映射失败，产物会非法")
                     }

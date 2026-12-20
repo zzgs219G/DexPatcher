@@ -83,10 +83,14 @@ object FastInjector {
             "${spec.methodName}${spec.methodSignature} 不存在或无方法体，需要全量写入来新建"
         )
 
-        // ── 粗筛三：带 try/catch 的方法需要重算 try_item 偏移 ──
-        if (DexPatcher.hasTryBlocks(dexBytes, header.codeOff)) {
-            return Result.NotApplicable("${spec.methodName} 带 try/catch 块，增量路径暂不支持")
-        }
+        // ── 粗筛三：带 try/catch 的方法 ──
+        //
+        // ⚠️ 2026-12-20 起**支持**了：头插 prefix 是「单一 delta」，
+        // `PoolInjector` 重建 tries 时会按 `old + prefix.size` 平移
+        // （try 的 start_addr/insn_count、handler 的 addr 都跟着挪）。
+        // 之前这里直接 NotApplicable —— 真实 dex 上那条路走不通：
+        // `xiApplication.onCreate`（第①层注入点）实测带 8 个 try。
+        // 保留这条注释是因为「带 try 不行」曾是本库的已知识别边界。
 
         // ── 第一步 + 第二步：编码指令，然后一次性完成「登记方法 + 插入调用」──
         //
@@ -182,6 +186,104 @@ object FastInjector {
                     // 它带着**分段耗时**（`1-read-sections=52ms 10b-annot=2642ms …`），
                     // 自己另拼一句会把它丢掉 —— 那样用户看到「注入 13 秒」时
                     // 完全不知道慢在哪一段，只能回来问我，我也只能靠猜。
+                    append(" ｜ ")
+                    append(patched.note)
+                },
+            )
+            is PoolInjector.Result.Failed ->
+                Result.NotApplicable("增量写入失败：${patched.reason}")
+        }
+    }
+
+    /**
+     * 往方法**开头**插这两行（artifact-pipeline 第①层 `inject-loadlib.py` 的等价物）：
+     * ```
+     * const-string v0, "<soName>"
+     * invoke-static {v0}, Ljava/lang/System;->loadLibrary(Ljava/lang/String;)V
+     * ```
+     *
+     * 与 [tryInject] 的区别：多了一条 `const-string`，它的 **string_idx**
+     * 在池重排后会变，必须回填（见 [PoolInjector.InsnPatch.newInsnsStringIdxWords]）。
+     *
+     * ## 寄存器
+     *
+     * 用 `v0`（**必须是局部寄存器**）。判据同 `inject-loadlib.py`：
+     * `registers_size > ins_size`（参数寄存器在末尾，`v0` 才是局部）。
+     * 零局部寄存器的方法返回 [Result.NotApplicable] —— 那时给 registers_size
+     * +1 会让参数寄存器编号整体平移（同 [PoolInjector.InsnPatch.insertBeforeReturn]
+     * 的说明），本入口不做。
+     */
+    fun tryInjectLoadLibrary(
+        dexBytes: ByteArray,
+        ownerType: String,
+        methodName: String,
+        methodSignature: String,
+        soName: String,
+        onStage: ((String) -> Unit)? = null,
+    ): Result {
+        val header = DexPatcher.codeHeader(dexBytes, ownerType, methodName, methodSignature)
+            ?: return Result.NotApplicable(
+                "${methodName}${methodSignature} 不存在或无方法体，需要全量写入来新建"
+            )
+        if (DexPatcher.hasTryBlocks(dexBytes, header.codeOff)) {
+            // 头插 prefix 是单一 delta，PoolInjector 会跟着平移 try 区间 —— 支持
+        }
+        if (header.registersSize <= header.insSize) {
+            return Result.NotApplicable(
+                "${methodName} 没有局部寄存器（registers_size=${header.registersSize}, " +
+                    "ins_size=${header.insSize}），插 const-string v0 会覆盖参数"
+            )
+        }
+        if (soName.isEmpty()) return Result.NotApplicable("soName 不能为空")
+
+        val call = SmaliCallParser.parseLine(
+            "invoke-static {v0}, Ljava/lang/System;->loadLibrary(Ljava/lang/String;)V"
+        )
+        val enc = when (val r = InstructionEncoder.encode(
+            call, InstructionEncoder.PLACEHOLDER, header.registersSize, header.insSize,
+        )) {
+            is InstructionEncoder.Result.Ok -> r
+            is InstructionEncoder.Result.Failed ->
+                return Result.NotApplicable("指令编码失败：${r.reason}")
+        }
+
+        // 指令序列：
+        //   字 0   const-string 的 unit0 = op(0x1a) | 寄存器号<<8（31c：AA = 寄存器）
+        //   字 1   const-string 的 string_idx  ← 占位，等池重排后回填
+        //   字 2.. invoke 的 3 个字（method_idx 在字 3）
+        val insns = ShortArray(2 + enc.insns.size)
+        insns[0] = (0x1a or (0 shl 8)).toShort()      // v0
+        insns[1] = 0                                  // string_idx 占位
+        for (i in enc.insns.indices) insns[2 + i] = enc.insns[i]
+        val methodIdxWords = listOf(2 + enc.methodIdxWord)
+
+        val patched = PoolInjector.addMethodRefs(
+            dexBytes,
+            listOf(
+                PoolInjector.MethodRefRequest(
+                    "Ljava/lang/System;", "loadLibrary",
+                    listOf("Ljava/lang/String;"), "V",
+                )
+            ),
+            PoolInjector.InsnPatch(
+                classType = ownerType,
+                methodName = methodName,
+                methodSig = methodSignature,
+                newInsns = insns,
+                methodIdxWords = methodIdxWords,
+                newInsnsStringIdxWords = listOf(1),
+                newInsnsStringIdxRefs = listOf(0),
+            ),
+            onStage = onStage,
+            strings = listOf(soName),
+        )
+        return when (patched) {
+            is PoolInjector.Result.Ok -> Result.Injected(
+                dex = patched.dex,
+                injectedCount = 1,
+                warnings = emptyList(),
+                note = buildString {
+                    append("池注入 + loadLibrary 头插：${dexBytes.size} → ${patched.dex.size} 字节")
                     append(" ｜ ")
                     append(patched.note)
                 },
