@@ -18,6 +18,12 @@ jian_box、Dex2C、artifact-pipeline。
 
 ## 增量写入怎么做的
 
+> ⚠️ 下面这段描述的是 `DexPatcher.replaceCode` 的**旧做法**，它违反 ART 的布局约束
+> （同 type 必须连续 / map offset 递增 / 段间零填充），产物会被 ART 拒收，
+> 仓库内已无调用。**当前实际生效的写入路径是 `PoolInjector`**（池注入 + 全段重排）。
+> 审核结论与「增量写入的完整设计方案（L0–L4 分级）」见
+> [架构文档.md](架构文档.md) 第二、三章。
+
 ```
 1. 原文件 0 .. 原大小   → 原样拷贝（一个字节不动）
 2. 文件末尾追加         → 新 code_item
@@ -61,6 +67,33 @@ jian_box、Dex2C、artifact-pipeline。
 依赖：仅 `com.android.tools.smali:smali-dexlib2:3.0.10`（**只用于读**）
 + kotlin-stdlib。无任何 `import android.*`。
 
+## 发布（组织级制品库）
+
+| 项 | 值 |
+|---|---|
+| 坐标 | `com.zzgs219:dexpatcher:<VERSION>` |
+| 制品库 | `zzgs219/maven-libs`（公开，匿名可读） |
+| 地址 | `https://maven.cnb.cool/zzgs219/maven-libs/-/packages/` |
+
+```kotlin
+// settings.gradle.kts
+maven { url = uri("https://maven.cnb.cool/zzgs219/maven-libs/-/packages/") }
+// build.gradle.kts
+implementation("com.zzgs219:dexpatcher:<VERSION>")
+```
+
+改版本号只改 `local-build/version.env` 一处；发布走 `.cnb.yml` 的
+`web_trigger_publish` 按钮或 `CNB_PUBLISH=1 bash local-build/ci.sh publish`。
+完整步骤见 [docs/发布流程.md](docs/发布流程.md)。
+
+## 文档
+
+| 文档 | 内容 |
+|---|---|
+| [流程文档.md](流程文档.md) | 项目树状结构、构建/测试/发布流程、改动记录 |
+| [架构文档.md](架构文档.md) | 分层架构 + **现有增量写法审核（P0/P1 缺陷清单）** + 完整设计方案（L0–L4 分级） |
+| [docs/发布流程.md](docs/发布流程.md) | 制品坐标、发布入口、发布后验证、下游接入、常见问题 |
+
 ## 测试
 
 ```bash
@@ -68,9 +101,12 @@ jian_box、Dex2C、artifact-pipeline。
 # 标题下四行命令
 ```
 
-9 个测试文件（14 条断言），覆盖：`DexPatcher` 增量、结构完整性、map 计数/偏移、
-metadata 完整性、方法体完整性、try 块重映射、LEB128、格式 3rc 布局、
-指令 start 语义。
+9 个测试类（14 条用例），覆盖：结构完整性、map 计数/偏移、metadata 完整性、
+方法体完整性、try 块重映射、格式 3rc 布局、指令 start 语义、debug_info 往返。
+
+⚠️ 这些测试**全部依赖外部样本 APK**（`~/i.apk`、`~/o.apk`、`~/orig.apk` 等），
+样本不在仓库里时用 `assumeTrue` 跳过 —— `./gradlew test` 实测 14 条用例 13 条 skipped
+（剩下 1 条是提前 return 的假绿）。详见 [架构文档.md](架构文档.md) §2.4。
 
 ⚠️ 另有 6 个测试仍留在 jian_box（依赖 `apk.ApkRepackager` / `axml.AxmlManifest` /
 `apk.ApkInjectPipeline`，这些没搬过来）。
