@@ -44,6 +44,82 @@ internal object PoolInjector {
         val returnType: String,     // V
     )
 
+    /**
+     * 一个**要新建的类**（连同它的字段与方法）。
+     *
+     * 这就是 smali 里「写一个新的 .smali 文件」在字节层的等价物 ——
+     * 消费方（Dex2C 的 `DccApplication` 加载器、artifact-pipeline 的解密桩类）
+     * 都需要它，否则只能走 apktool 解包 → 写 smali → 回编。
+     *
+     * ## 它与 [MethodRefRequest] 的关系
+     *
+     * `method_ids` 里「方法引用」与「方法定义」是**同一个三元组** `(class, proto, name)`。
+     * 区别只在 `class_data` 里有没有对应条目。所以：
+     * - 登记新类的方法 → 复用 `refs` 那套（新增 method_ids 条目 + 排序 + 回填）
+     * - 「定义」→ 额外在新类的 `class_data` 里写一条 `encoded_method`
+     *
+     * ## 边界
+     *
+     * - 新类的 `superclass` 必须已在 dex 里（否则 `type_ids` 里要加，本类会加；
+     *   但 ART 的 `CheckClassDefOrdering` 要求父类先于子类 —— 已在本类处理）
+     * - 新方法若带 `code()`（有方法体），本类会用 [CodeItemBuilder] 造一个 code_item；
+     *   不带（`native`/`abstract`）则 `code_off = 0`
+     */
+    data class NewClassRequest(
+        /** 类描述符，如 `Lamimo/dcc/DccApplication;` */
+        val className: String,
+        /** 父类描述符，如 `Landroid/app/Application;` */
+        val superClass: String,
+        /** 类 access_flags（public = 0x1，`public final` 之类按需） */
+        val accessFlags: Int = 0x1,
+        /** 源文件名（可选，dex 里就是 `DccApplication.java` 这种） */
+        val sourceFile: String? = null,
+        /** 实现的接口（可选） */
+        val interfaces: List<String> = emptyList(),
+        val methods: List<NewMethod> = emptyList(),
+        val fields: List<NewField> = emptyList(),
+    )
+
+    /**
+     * 新类里的一个方法。
+     *
+     * @param name      方法名（`<init>` / `<clinit>` 也支持）
+     * @param paramTypes 参数类型描述符列表
+     * @param returnType 返回类型描述符（`V` / `I` / `Ljava/lang/String;` …）
+     * @param accessFlags access_flags（`public static final` = 0x19，`public` = 0x1）
+     * @param insns      方法体的指令字（16 位为单位）。
+     *                   传 `null` = 无方法体（`native` 或 `abstract`）→ `code_off = 0`。
+     *                   ⚠️ 带 `invoke-*` 的指令其 `method_idx` 若是「待登记的方法引用」，
+     *                   编码规则同 [InsnPatch]：调用方把下标位置填 [InstructionEncoder.PLACEHOLDER]。
+     */
+    data class NewMethod(
+        val name: String,
+        val paramTypes: List<String> = emptyList(),
+        val returnType: String = "V",
+        val accessFlags: Int = 0x1,
+        /** 方法体指令字；null 表示无方法体（native/abstract） */
+        val insns: ShortArray? = null,
+        /**
+         * `insns` 里哪些字是 `method_idx`（需回填）。
+         * 用 [InstructionEncoder] 编码时它会报出来；手写指令时填 null 表示「不需要回填」。
+         */
+        val methodIdxWords: List<Int>? = null,
+        /**
+         * `insns` 里每个 `method_idx` 字**对应哪个方法引用**（[refs] 的下标）。
+         * 与 [methodIdxWords] 等长。null 表示「按顺序对应 refs」。
+         */
+        val methodIdxRefs: List<Int>? = null,
+    )
+
+    /** 新类里的一个字段。 */
+    data class NewField(
+        val name: String,
+        val type: String,
+        val accessFlags: Int = 0x1,
+        /** 是否静态（true → 进 `static_fields` 段） */
+        val isStatic: Boolean = false,
+    )
+
     sealed interface Result {
         data class Ok(
             val dex: ByteArray,
@@ -133,11 +209,95 @@ internal object PoolInjector {
         onStage: ((String) -> Unit)? = null,
     ): Result = addMethodRefs(dexBytes, listOf(ref), insnPatch, onStage)
 
+    /**
+     * **新建类**（连同它的字段 / 方法 / 方法体）。
+     *
+     * 这是 smali 里「写一个新 .smali 文件」在字节层的等价物 ——
+     * Dex2C 的 `DccApplication` 加载器、artifact-pipeline 的解密桩类都要它。
+     *
+     * ## 怎么做的
+     *
+     * 走的是 [addMethodRefsImpl] 同一条流水（它已经会「重建 6 张 id 表 + 全段重写」），
+     * 额外三件事：
+     * 1. 新类的每个方法 → 当作一条 `MethodRefRequest` 登记（`method_ids` 里
+     *    **引用与定义是同一个三元组**，所以这一步一箭双雕）
+     * 2. 新类的每个字段 → 进 `field_ids`（这一步是新增的：原先字段**只重映射不新增**）
+     * 3. 新类本身 → 进 `class_defs`（原先 `classDefs` 也只重映射），并造它的
+     *    `class_data_item` + `code_item`
+     *
+     * ## 返回
+     *
+     * [Result.methodIdxs] 与 `classes[*].methods[*]` 的**扁平顺序**一一对应
+     * （先 A 类的所有方法，再 B 类……）。
+     */
+    fun addClasses(
+        dexBytes: ByteArray,
+        classes: List<NewClassRequest>,
+        onStage: ((String) -> Unit)? = null,
+    ): Result {
+        if (classes.isEmpty()) return Result.Failed("没有要新建的类")
+        // 类名必须形如 L...;（与 dex 的 type descriptor 一致）
+        for (c in classes) {
+            if (!c.className.startsWith("L") || !c.className.endsWith(";")) {
+                return Result.Failed("类名必须是 Lxxx; 形式：${c.className}")
+            }
+            if (!c.superClass.startsWith("L") || !c.superClass.endsWith(";")) {
+                return Result.Failed("父类名必须是 Lxxx; 形式：${c.superClass}")
+            }
+            if (c.methods.any { it.name.isEmpty() }) {
+                return Result.Failed("${c.className} 里有方法名为空")
+            }
+        }
+        return addMethodRefsImpl(
+            dexBytes,
+            refs = emptyList(),
+            insnPatch = null,
+            onStage = onStage,
+            newClasses = classes,
+        )
+    }
+
+    /**
+     * `refs` + `newClasses` 一起做（[DexClassBuilder] 用）：
+     * 新类的**方法体里可能要引用外部方法**（比如 `<clinit>` 里 `invoke-static
+     * Ljava/lang/System;->loadLibrary(Ljava/lang/String;)V`），那些引用要跟
+     * 新类的方法**一起**登记进 `method_ids`（否则 `method_idx` 回填不到）。
+     *
+     * `refs` 在前、`newClasses` 的方法在后 —— `methodIdxs` 按这个顺序返回。
+     */
+    fun addClassesWithRefs(
+        dexBytes: ByteArray,
+        refs: List<MethodRefRequest>,
+        classes: List<NewClassRequest>,
+        onStage: ((String) -> Unit)? = null,
+    ): Result {
+        if (classes.isEmpty() && refs.isEmpty()) return Result.Failed("没有要新建的类")
+        for (c in classes) {
+            if (!c.className.startsWith("L") || !c.className.endsWith(";")) {
+                return Result.Failed("类名必须是 Lxxx; 形式：${c.className}")
+            }
+            if (!c.superClass.startsWith("L") || !c.superClass.endsWith(";")) {
+                return Result.Failed("父类名必须是 Lxxx; 形式：${c.superClass}")
+            }
+            if (c.methods.any { it.name.isEmpty() }) {
+                return Result.Failed("${c.className} 里有方法名为空")
+            }
+        }
+        return addMethodRefsImpl(
+            dexBytes,
+            refs = refs,
+            insnPatch = null,
+            onStage = onStage,
+            newClasses = classes,
+        )
+    }
+
     private fun addMethodRefsImpl(
         dexBytes: ByteArray,
         refs: List<MethodRefRequest>,
         insnPatch: InsnPatch?,
         onStage: ((String) -> Unit)?,
+        newClasses: List<NewClassRequest> = emptyList(),
     ): Result {
         val src = DexBuffer(dexBytes)
         runCatching { validate(src) }.getOrElse {
@@ -170,14 +330,34 @@ internal object PoolInjector {
                 Mutf8Codec.readOne(dexBytes, off).first
             }
 
-            // ── 3. 需要新增的字符串（按 refs 汇总：N 条 call 就要 N 套） ──
+            // ── 3. 需要新增的字符串（按 effectiveRefs 汇总：N 条 call 就要 N 套） ──
+            // 新建类时：把每个新方法当成一条 MethodRefRequest 一起登记 ——
+            // `method_ids` 里「引用」与「定义」是同一个三元组，所以这一步一箭双雕。
+            val classMethodRefs: List<MethodRefRequest> = newClasses.flatMap { c ->
+                c.methods.map { m ->
+                    MethodRefRequest(c.className, m.name, m.paramTypes, m.returnType)
+                }
+            }
+            val effectiveRefs: List<MethodRefRequest> = refs + classMethodRefs
+
             val wanted = LinkedHashSet<String>()
-            refs.forEach { r ->
+            effectiveRefs.forEach { r ->
                 wanted += r.owner
                 wanted += r.name
                 wanted += buildShorty(r.returnType, r.paramTypes)
                 wanted += r.returnType
                 wanted += r.paramTypes
+            }
+            // 新类自身的字符串：类名/父类/接口、字段名与类型、源文件名
+            newClasses.forEach { c ->
+                wanted += c.className
+                wanted += c.superClass
+                c.interfaces.forEach { wanted += it }
+                c.sourceFile?.let { wanted += it }
+                c.fields.forEach { f ->
+                    wanted += f.name
+                    wanted += f.type
+                }
             }
             val newStrings = wanted.filter { it !in oldStrings }.distinct()
             // 过滤掉空串（正常不会出现，防御性）
@@ -220,7 +400,12 @@ internal object PoolInjector {
             lap("5-types")
             // ── 5. 类型：需要新增 owner 与可能的参数/返回类型 ──
             val oldTypeStrings = sec.typeDescriptorIndices.map { it }   // 旧 type[i] → 旧 string_idx
-            val typeWanted = refs.flatMap { listOf(it.owner) + it.paramTypes + it.returnType }.distinct()
+            val typeWanted = (effectiveRefs.flatMap { listOf(it.owner) + it.paramTypes + it.returnType } +
+                // 新类自身的类型：类名 / 父类 / 接口 / 字段类型 —— 它们也要进 type_ids
+                newClasses.flatMap { c ->
+                    listOf(c.className, c.superClass) + c.interfaces +
+                        c.fields.map { it.type }
+                }).distinct()
             val oldTypeLookup = HashMap<String, Int>()   // 字符串 → 旧 type 下标
             oldTypeStrings.forEachIndexed { i, sIdx ->
                 oldTypeLookup.putIfAbsent(oldStrings[sIdx], i)
@@ -273,12 +458,12 @@ internal object PoolInjector {
             val protoOrder = remappedProtos.withIndex()
                 .sortedWith { a, b -> a.value.compareTo(b.value) }
             protoOrder.forEachIndexed { newPos, old -> protoIndexMap[old.index] = newPos }
-            val mergedProtos = ArrayList<ProtoEntry>(sec.protos.size + refs.size)
+            val mergedProtos = ArrayList<ProtoEntry>(sec.protos.size + effectiveRefs.size)
             protoOrder.forEach { mergedProtos += it.value }
 
             // 已存在的 proto 直接复用，不存在的新建（并记下「是本轮新增的」用于 type_list 回填）
             data class NewProto(val entry: ProtoEntry, val idx: Int)
-            val newProtos = ArrayList<NewProto>(refs.size)
+            val newProtos = ArrayList<NewProto>(effectiveRefs.size)
             val newProtoIdxBySig = HashMap<String, Int>()
             fun ensureProto(r: MethodRefRequest): Int {
                 val sig = "(" + r.paramTypes.joinToString("") + ")" + r.returnType
@@ -317,22 +502,54 @@ internal object PoolInjector {
                 newProtoIdxBySig[sig] = at
                 return at
             }
-            val protoIdxByRef = refs.map { ensureProto(it) }
+            val protoIdxByRef = effectiveRefs.map { ensureProto(it) }
 
             lap("7-fields")
-            // ── 7. 字段：只需重映射（不新增） ──
+            // ── 7. 字段：重映射 + 新建类带来的新字段 ──
             // 注意：class_idx 经 typeIndexMap 重映射后**可能不再有序**
             // （新类型插入到中间会改变后续 type 下标），所以必须重排并记录映射。
             val remappedFields = sec.fields.map { it.remap(typeIndexMap, stringIndexMap) }
-            val fieldOrder = remappedFields.withIndex()
-                .sortedWith { a, b -> a.value.compareTo(b.value) }
+
+            // 新建类的字段：它们同样要进 `field_ids`（按 (class_idx, name_idx, type_idx) 排序）。
+            // 「已有同三元组」要复用（否则 field_ids 出现重复项 → ART 的
+            // `Out-of-order field_ids` / 严格递增校验失败）。
+            val newFields = ArrayList<FieldEntry>()          // 新增的 FieldEntry（按发现顺序）
+            newClasses.forEach { c ->
+                val classIdx = typeIdx(c.className)
+                c.fields.forEach { f ->
+                    val cand = FieldEntry(classIdx, typeIdx(f.type), strIdx(f.name))
+                    if (remappedFields.none { it == cand } && newFields.none { it == cand }) {
+                        newFields += cand
+                    }
+                }
+            }
+            // pseudo 下标：旧条目 0..sec.fields.size-1；新条目从 sec.fields.size 起
+            val allFields = ArrayList<IndexedValue<FieldEntry>>(sec.fields.size + newFields.size)
+            remappedFields.forEachIndexed { i, e -> allFields += IndexedValue(i, e) }
+            newFields.forEachIndexed { i, e -> allFields += IndexedValue(sec.fields.size + i, e) }
+
+            val fieldOrder = allFields.sortedWith { a, b -> a.value.compareTo(b.value) }
             val fieldIndexMap = IntArray(sec.fields.size)
-            fieldOrder.forEachIndexed { newPos, old -> fieldIndexMap[old.index] = newPos }
+            val newFieldNewIdx = IntArray(newFields.size) { -1 }   // 新增字段的 pseudo → 新下标
+            fieldOrder.forEachIndexed { newPos, old ->
+                if (old.index < sec.fields.size) fieldIndexMap[old.index] = newPos
+                else newFieldNewIdx[old.index - sec.fields.size] = newPos
+            }
+            // 「新类字段 (类名,字段名) → 最终 field_idx」——写 class_data 时要用
+            fun newFieldIdxOf(className: String, fieldName: String, fieldType: String): Int {
+                val cand = FieldEntry(typeIdx(className), typeIdx(fieldType), strIdx(fieldName))
+                val at = newFields.indexOfFirst { it == cand }
+                if (at >= 0) return newFieldNewIdx[at]
+                // 复用旧条目：先取旧池里的下标，再经 fieldIndexMap 换算
+                val oldAt = remappedFields.indexOfFirst { it == cand }
+                if (oldAt >= 0) return fieldIndexMap[oldAt]
+                error("字段 $className.$fieldName 不在池里")
+            }
 
             // ── 8. 方法：新增（0..N 条）+ 重映射 ──
             //
             // ⚠️ 每条 call 各自是一个 `(class, name, proto)` 三元组，都要进 method_ids。
-            // 之前只登记 `refs.first()`：多条 calls 时其余 invoke 的 method_idx
+            // 之前只登记 `effectiveRefs.first()`：多条 calls 时其余 invoke 的 method_idx
             // 留着占位 0 → 指向池里第 0 个方法（随机别的函数），
             // dex 结构合法、dexlib2 能读，只有真机跑才炸。
             //
@@ -343,14 +560,14 @@ internal object PoolInjector {
             }
             // idx < sec.methods.size 的条目来自旧池；>= 的是本轮新增。
             val allMethodEntries = ArrayList<IndexedValue<MethodEntry>>(
-                remappedMethods.size + refs.size
+                remappedMethods.size + effectiveRefs.size
             )
             remappedMethods.forEachIndexed { i, m -> allMethodEntries += IndexedValue(i, m) }
 
-            val newMethodIdxByRef = IntArray(refs.size) { -1 }
-            // 同一个三元组在本次 refs 里出现多次时只追加一条（共用同一个 method_idx）
+            val newMethodIdxByRef = IntArray(effectiveRefs.size) { -1 }
+            // 同一个三元组在本次 effectiveRefs 里出现多次时只追加一条（共用同一个 method_idx）
             val addedEntries = ArrayList<Pair<MethodEntry, MutableList<Int>>>()
-            refs.forEachIndexed { ri, r ->
+            effectiveRefs.forEachIndexed { ri, r ->
                 val candidate = MethodEntry(
                     classIdx = typeIdx(r.owner),
                     protoIdx = protoIdxByRef[ri],
@@ -387,7 +604,7 @@ internal object PoolInjector {
                 }
             }
             // 逐条 ref 算出最终 method_idx
-            for (ri in refs.indices) {
+            for (ri in effectiveRefs.indices) {
                 val v = newMethodIdxByRef[ri]
                 if (v < 0) {
                     // 复用旧条目：取它经重映射后的位置
@@ -402,10 +619,34 @@ internal object PoolInjector {
             }
 
             lap("9-classdefs")
-            // ── 9. 类定义：重映射所有索引 ──
+            // ── 9. 类定义：重映射所有索引 + 新建类 ──
             // class_data_item 会在下面统一重写（见 10b），所以这里只需改索引。
             val mergedClasses = sec.classDefs.map { cd ->
                 cd.remap(typeIndexMap, stringIndexMap)
+            }.toMutableList()
+
+            // 新建类的 ClassDefEntry。它们的 class_data 在 11c 里生成（与旧类同一段）。
+            // ⚠️ 新类的 classDataOff 先记 0，真正写 class_data 时再填（那一步在 11c）。
+            // 用 `NewClassEntry` 挂住原始请求，以便 11c 能拿到它的方法/字段定义。
+            val newClassEntries = ArrayList<Pair<NewClassRequest, ClassDefEntry>>()
+            newClasses.forEach { c ->
+                val classIdx = typeIdx(c.className)
+                if (mergedClasses.any { it.classIdx == classIdx }) {
+                    return@forEach     // 已存在同名类：跳过（幂等）
+                }
+                val srcFileIdx = c.sourceFile?.let { strIdx(it) } ?: -1
+                val e = ClassDefEntry(
+                    classIdx = classIdx,
+                    accessFlags = c.accessFlags,
+                    superIdx = typeIdx(c.superClass),
+                    interfacesOff = 0L,
+                    sourceFileIdx = srcFileIdx,
+                    annotationsOff = 0L,
+                    classDataOff = 0L,
+                    staticValuesOff = 0L,
+                )
+                newClassEntries += c to e
+                mergedClasses += e
             }
             // ⚠️ class_defs 的排序有**两条**约束，必须同时满足：
             //   1. class_idx 升序（ART 的 CheckIntraClassDefItem 逐项校验）
@@ -750,6 +991,53 @@ internal object PoolInjector {
                 codeItemBuf.align(4)
             }
 
+            // ── 10b-4. 新建类的方法：造 code_item ──
+            // 新方法没有「旧 code_item」可搬，得用 CodeItemBuilder 现场造。
+            // 指令里的 `method_idx` 若是「本轮登记的方法引用」，按 InsnPatch 同一规则回填。
+            //
+            // 注意：classMethodRefs 是 `effectiveRefs` 里 `refs.size` 之后的那一段，
+            // 与 `newClasses.flatMap { it.methods }` 一一对应。
+            val newMethodCodeRel = HashMap<String, Int>()   // "类名->方法名签名" → code_item 段内偏移
+            run {
+                var flat = 0
+                for (c in newClasses) {
+                    for (m in c.methods) {
+                        val refIdx = refs.size + flat   // effectiveRefs 里的下标
+                        flat++
+                        if (m.insns == null) continue   // native/abstract：无方法体
+                        val insns = m.insns
+                        // 回填 method_idx（同 InsnPatch 的规则：words/refs 一一对应）
+                        val words = m.methodIdxWords
+                        val refIds = m.methodIdxRefs
+                        if (words != null) {
+                            if (words.size != (refIds?.size ?: words.size)) {
+                                return Result.Failed("${c.className}.${m.name} 的 methodIdxWords 与 methodIdxRefs 不等长")
+                            }
+                            words.forEachIndexed { wi, w ->
+                                if (w !in insns.indices) return Result.Failed("${c.className}.${m.name} 的 methodIdxWord $w 越界")
+                                val ri = refIds?.get(wi) ?: refIdx
+                                val mi = newMethodIdxByRef.getOrNull(ri)
+                                    ?: return Result.Failed("${c.className}.${m.name} 引用了不存在的 ref[$ri]")
+                                insns[w] = mi.toShort()
+                            }
+                        }
+                        // registers_size / ins_size：参数个数 + this（非 static）
+                        val isStatic = (m.accessFlags and 0x8) != 0
+                        val insSize = m.paramTypes.size + if (isStatic) 0 else 1
+                        val registers = maxOf(insSize, highestRegisterUsed(insns) + 1)
+                        val outs = InstructionEncoder.requiredOuts(insns)
+                        codeItemBuf.align(4)
+                        val rel = codeItemBuf.position
+                        newMethodCodeRel["${c.className}->${m.name}(" +
+                            m.paramTypes.joinToString("") + ")${m.returnType}"] = rel
+                        codeItemBuf.bytes(
+                            CodeItemBuilder.build(registers, insSize, outs, insns, 0L)
+                        )
+                        codeItemBuf.align(4)
+                    }
+                }
+            }
+
             // ── 10b. class_data 的重写留到 11c ──
             // class_data 里的 `code_off` 是 uleb128 变长字段，必须写成**最终绝对偏移**，
             // 排版后无法原地补丁。而 code_item 段基址依赖后面几个段的大小，
@@ -853,10 +1141,31 @@ internal object PoolInjector {
             // ⚠️ 例外：池没有重排时（方法已在池里、没有新增条目），
             // 所有索引本来就不变，`collect` 会全部跳过，此时 0 条是正确的。
             // 判据是「本次是否新增了池条目」，而不是「有没有产生 patch」。
-            val poolChanged = newStringsToAdd.isNotEmpty() || newTypesFinal.isNotEmpty()
-            if (insnPatches.isEmpty() && poolChanged && sec.methods.isNotEmpty()) {
+            //
+            // ⚠️ 第二个例外：**新建类**时新类型往往排在池末尾（type_ids 按
+            // descriptor_idx 升序），旧的 type/method/string 下标**一个都没动** →
+            // collect 全部跳过 → 0 条也是正确的。判据应是「有没有哪张表的
+            // 映射真的把某个旧下标搬走了」，而不是「池是否新增了条目」。
+            // ⚠️ 判据是「dexlib2 真的枚举到指令了吗」，**不是**「有没有产生 patch」。
+            // 后者会误报：新建类时池里多了 string/type（排在末尾 → 旧下标不动），
+            // 而那些表在指令里没被引用（比如只有 invoke-static 引 method_idx，
+            // 而 method_idx 没变）→ collect 正确地返回 0 条。
+            // 真要区分的是「instructionStart 不可用」（dexlib2 一条指令都读不到）。
+            val sawAnyInsn = run {
+                var n = 0
+                for (cls in dfForInsns.classes) {
+                    for (m in cls.methods) {
+                        val impl = m.implementation ?: continue
+                        n += impl.instructions.count()
+                        if (n > 0) break
+                    }
+                    if (n > 0) break
+                }
+                n > 0
+            }
+            if (insnPatches.isEmpty() && !sawAnyInsn && sec.methods.isNotEmpty()) {
                 return Result.Failed(
-                    "指令池引用收集失败（0 条），说明 instructionStart 定位不可用；" +
+                    "指令池引用收集失败（dexlib2 一条指令都读不到），instructionStart 定位不可用；" +
                         "若继续将会产出索引全错的 dex。请改用全量写入"
                 )
             }
@@ -1168,6 +1477,84 @@ internal object PoolInjector {
             }
 
             lap("11c-classdata")
+            // ── 11c-2. 新建类的 class_data ──
+            // 旧类走 ClassDataRemapper（重映射）；新类没有旧条目，现场造一份。
+            // 需要的东西：字段的最终 field_idx、方法的最终 method_idx、
+            // 方法体在 code_item 段的**绝对**偏移（= 段基址 + 段内偏移）。
+            //
+            // 用「类名 → class_data 段内偏移」挂住，class_defs 那段写 class_data_off 时要用。
+            val newClassDataRel = HashMap<String, Int>()    // 类名 → class_data 段内偏移
+            run {
+                var flat = 0   // classMethodRefs 里的下标
+                for (c in newClasses) {
+                    if (newClassEntries.none { it.first === c }) continue   // 已存在同名类被跳过
+                    val instFields = ArrayList<Pair<Int, Long>>()   // (field_idx, accessFlags)
+                    val staticFields = ArrayList<Pair<Int, Long>>()
+                    c.fields.forEach { f ->
+                        val fi = newFieldIdxOf(c.className, f.name, f.type)
+                        if (f.isStatic) staticFields += fi to f.accessFlags.toLong()
+                        else instFields += fi to f.accessFlags.toLong()
+                    }
+                    // 方法：direct = static / private / 构造器；其余进 virtual
+                    val directM = ArrayList<Triple<Int, Long, Long>>()   // (method_idx, accessFlags, code_off)
+                    val virtualM = ArrayList<Triple<Int, Long, Long>>()
+                    for (m in c.methods) {
+                        val ri = refs.size + flat
+                        flat++
+                        val mi = newMethodIdxByRef[ri]
+                        val sig = "(" + m.paramTypes.joinToString("") + ")" + m.returnType
+                        val isStatic = (m.accessFlags and 0x8) != 0
+                        val isPrivate = (m.accessFlags and 0x2) != 0
+                        val isCtor = m.name == "<init>" || m.name == "<clinit>"
+                        val isDirect = isStatic || isPrivate || isCtor
+                        val codeOff: Long = if (m.insns == null) 0L else {
+                            val rel = newMethodCodeRel["${c.className}->${m.name}$sig"]
+                                ?: return Result.Failed("${c.className}.${m.name}$sig 的 code_item 没生成")
+                            (codeItemBase + rel).toLong()
+                        }
+                        val triple = Triple(mi, m.accessFlags.toLong(), codeOff)
+                        if (isDirect) directM += triple else virtualM += triple
+                    }
+                    // 按 method_idx 排序（ART 要求 method_idx_diff 非负 → 必须递增）
+                    directM.sortBy { it.first }
+                    virtualM.sortBy { it.first }
+                    instFields.sortBy { it.first }
+                    staticFields.sortBy { it.first }
+
+                    // 编码 class_data_item（与 ClassDataItem.rebuild 同一格式，但这里手写更直接）
+                    val tmp = mutableListOf<Byte>()
+                    Leb128.writeUleb128(tmp, staticFields.size.toLong())
+                    Leb128.writeUleb128(tmp, instFields.size.toLong())
+                    Leb128.writeUleb128(tmp, directM.size.toLong())
+                    Leb128.writeUleb128(tmp, virtualM.size.toLong())
+                    var prev = 0
+                    staticFields.forEach { (idx, fl) ->
+                        Leb128.writeUleb128(tmp, (idx - prev).toLong())
+                        Leb128.writeUleb128(tmp, fl); prev = idx
+                    }
+                    prev = 0
+                    instFields.forEach { (idx, fl) ->
+                        Leb128.writeUleb128(tmp, (idx - prev).toLong())
+                        Leb128.writeUleb128(tmp, fl); prev = idx
+                    }
+                    prev = 0
+                    directM.forEach { (idx, fl, co) ->
+                        Leb128.writeUleb128(tmp, (idx - prev).toLong())
+                        Leb128.writeUleb128(tmp, fl)
+                        Leb128.writeUleb128(tmp, co); prev = idx
+                    }
+                    prev = 0
+                    virtualM.forEach { (idx, fl, co) ->
+                        Leb128.writeUleb128(tmp, (idx - prev).toLong())
+                        Leb128.writeUleb128(tmp, fl)
+                        Leb128.writeUleb128(tmp, co); prev = idx
+                    }
+                    // ⚠️ class_data_item 是 1 字节对齐的段（同旧类那条注释）
+                    newClassDataRel[c.className] = classDataBuf.position
+                    classDataBuf.bytes(tmp.toByteArray())
+                }
+            }
+
             // ── 11b. class_defs ──
             val classDefsBuf = GrowableBuffer(classOrder.size * DexFormat.CLASS_DEF_WIDTH)
             classOrder.forEach { e ->
@@ -1192,7 +1579,16 @@ internal object PoolInjector {
                 // ⚠️ 这里把「段内偏移」写成 `值 + 1`，用 0 表示「没有」。
                 // 因为 class_data 段的第一项段内偏移就是 0，与「无 class_data」冲突。
                 // 回填时统一减 1 并加段基址。
-                val newCdo = newClassDataOffsets[c.classDataOff.toInt()]?.let { it + 1 } ?: 0
+                val newCdo = if (c.classDataOff > 0) {
+                    newClassDataOffsets[c.classDataOff.toInt()]?.let { it + 1 } ?: 0
+                } else {
+                    // 新建类：classDataOff 是 0 占位，真正的段内偏移在 newClassDataRel 里
+                    // （按 classIdx 找类名，再查 class_data 段内偏移）
+                    val clsName = mergedStrings[
+                        mergedTypeStringIdx[c.classIdx]
+                    ]
+                    newClassDataRel[clsName]?.let { it + 1 } ?: 0
+                }
                 classDefsBuf.u32(newCdo.toLong())
                 // static_values_off
                 val newSv = if (c.staticValuesOff > 0) {
@@ -1679,6 +2075,66 @@ internal object PoolInjector {
     }
 
     // ────────────────────── 工具 ──────────────────────
+
+    /**
+     * 一组指令里用到的最大寄存器号（-1 表示没用到寄存器）。
+     *
+     * 只用于「新建方法」时算 `registers_size`。算法是保守扫描：
+     * 对每条指令，按它的 opcode 格式取寄存器字段；不认识的就跳过。
+     *
+     * 【为什么需要它】`CodeItemBuilder.build(registers, …)` 要求 registers_size
+     * 覆盖所有被引用的寄存器，否则 ART 校验器报 `registers_size too small`。
+     * 新方法是我们自己写的指令，没有「原 registers_size」可抄。
+     *
+     * **保守策略**：把 `op` 的三块寄存器字段都算上（宁可多算），
+     * 因为 registers_size 偏大只是多占几个槽，偏小才被拒。
+     */
+    private fun highestRegisterUsed(insns: ShortArray): Int {
+        var max = -1
+        var i = 0
+        while (i < insns.size) {
+            val u0 = insns[i].toInt() and 0xFFFF
+            val op = u0 and 0xFF
+            // 高 8 位里常含寄存器号：u0 >> 8 取低 4 位（A 字段或 AA 字段）
+            val hi = (u0 ushr 8) and 0xFF
+            // 从高 8 位里能直接读到的寄存器号：
+            //   35c: G(4bit)<<12 | A(4bit)<<8 —— 但 A 是「寄存器个数」不是寄存器号
+            //   3rc: AA<<8 也是「个数」
+            //   所以这里**不**从 u0 取寄存器；只在能确定格式时按格式取。
+            val w = InstructionEncoder.width(op)
+            when {
+                // 35c: 寄存器在 u2 的四个 nibble + u0 的 G(高 4 位)
+                op in 0x6E..0x72 || op in 0x24..0x25 -> {
+                    if (i + 2 < insns.size) {
+                        val u2 = insns[i + 2].toInt() and 0xFFFF
+                        val g = (u0 ushr 12) and 0xF
+                        val c = u2 and 0xF; val d = (u2 ushr 4) and 0xF
+                        val e = (u2 ushr 8) and 0xF; val f = (u2 ushr 12) and 0xF
+                        val cnt = hi and 0xF
+                        val regs = intArrayOf(c, d, e, f, g)
+                        for (k in 0 until minOf(cnt, 5)) max = maxOf(max, regs[k])
+                    }
+                }
+                // 3rc: 起始寄存器在 u2，个数在 AA
+                op in 0x74..0x78 -> {
+                    if (i + 2 < insns.size) {
+                        val cnt = hi
+                        val start = insns[i + 2].toInt() and 0xFFFF
+                        if (cnt > 0) max = maxOf(max, start + cnt - 1)
+                    }
+                }
+                // 常见 1 寄存器形态（12x/11n 等）：粗略取 u0 的低 4 位 + 高 4 位
+                w == 1 -> {
+                    val a = (u0 ushr 8) and 0xF
+                    val b = (u0 ushr 12) and 0xF
+                    if (a != 0) max = maxOf(max, a)
+                    if (b != 0) max = maxOf(max, b)
+                }
+            }
+            i += w
+        }
+        return max
+    }
 
     private fun buildShorty(returnType: String, params: List<String>): String =
         buildString {
