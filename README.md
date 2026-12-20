@@ -1,0 +1,82 @@
+# DexPatcher
+
+dex 字节级的**增量编辑器**：只改必须改的字节，其余原样拷贝。
+
+从 `jian_box` 的 `apkforge-core` 搬出（2026-12-20），目标是三处共用一套：
+jian_box、Dex2C、artifact-pipeline。
+
+## 为什么需要它
+
+`DexPool.writeTo`（dexlib2 的全量写回）会重建整个字符串池／类型池／方法池：
+
+| 操作 | 耗时 | 说明 |
+|---|---|---|
+| `DexPool.writeTo`（什么都不改） | 11.5 s | 40MB、16972 类的 dex |
+| 增量写「往方法开头插 1 条指令」 | 80 ms | 只动十几个字节 |
+
+所以「**读**用 dexlib2，**写**自己来」——dexlib2 保持官方版本，不 fork。
+
+## 增量写入怎么做的
+
+```
+1. 原文件 0 .. 原大小   → 原样拷贝（一个字节不动）
+2. 文件末尾追加         → 新 code_item
+3. 文件末尾继续追加     → 新 class_data_item
+4. 原位改 4 字节        → class_def_item.class_data_off
+5. 原位改 header        → file_size / data_size
+6. 重写 map_list 到文件末尾（dex 规范要求它必须是最后一个结构）
+7. 重算                 → Adler32 checksum + SHA-1 signature
+旧 code_item / class_data_item 留在原地成为孤儿 —— 这是「不移动任何既有
+数据」的代价：文件略大，换零拷贝成本。
+```
+
+## 能力边界（三条，不是妥协而是「增量」的固有前提）
+
+- **不支持带 try/catch 的方法**（`tries_size > 0`）—— 要重算 try 项偏移并
+  满足 4 字节对齐。遇到时如实报错，调用方走全量路径。
+- **不支持新增方法**（`class_data_item` 里没有这个条目）—— 那是「修改结构」
+  而不是「替换方法体」，需同步 `method_ids`。
+- **不支持修改指令引用的常量池** —— 注入的调用指向的类／方法必须已在池里。
+  要改池走 `PoolInjector`（重建索引段，数据段不动）。
+
+## 模块结构
+
+全部单层包 `dexpatcher`：
+
+| 文件 | 职责 |
+|---|---|
+| `DexPatcher.kt` | 增量写入入口：`replaceCode(dexBytes, req)` |
+| `FastInjector.kt` | 门面：先试增量，不行如实说为什么 → 调用方退回全量 |
+| `PoolInjector.kt` | 池注入（重建索引段，追加到文件末尾） |
+| `DexCallInjector.kt` | 全量路径（dexlib2 `DexPool`） |
+| `ClassDataItem.kt` | `class_data_item` 解析／重编码（差分编码！） |
+| `CodeItemBuilder.kt` | `code_item` 构造 |
+| `InstructionEncoder.kt` | smali invoke → 35c／3rc 指令字 |
+| `DexFormat.kt` `DexBuffer.kt` `Leb128.kt` `ByteSink.kt` | 底层原语 |
+| `InstructionRefRemapper.kt` `ClassDataRemapper.kt` `DebugInfoRemapper.kt` `AnnotationRemapper.kt` `EncodedValueRemapper.kt` `TryBlockRemapper.kt` `TypeListRemapper.kt` | 索引重映射 |
+| `DexSectionLayout.kt` | 段布局 |
+| `Mutf8Codec.kt` | MUTF-8 编解码 |
+| `DexOpcodes.kt` `SmaliCallParser.kt` | dex 版本／smali invoke 解析 |
+
+依赖：仅 `com.android.tools.smali:smali-dexlib2:3.0.10`（**只用于读**）
++ kotlin-stdlib。无任何 `import android.*`。
+
+## 测试
+
+```bash
+# 手机上不能跑 gradle（会拉起 daemon 杀后台），用 kotlinc 手动：见下方「本机构建」
+# 标题下四行命令
+```
+
+9 个测试文件（14 条断言），覆盖：`DexPatcher` 增量、结构完整性、map 计数/偏移、
+metadata 完整性、方法体完整性、try 块重映射、LEB128、格式 3rc 布局、
+指令 start 语义。
+
+⚠️ 另有 6 个测试仍留在 jian_box（依赖 `apk.ApkRepackager` / `axml.AxmlManifest` /
+`apk.ApkInjectPipeline`，这些没搬过来）。
+
+## 已知未完成
+
+- **jian_box 侧还没切依赖**：`apkforge-core` 里那 22 个原文件还在（重复两份）。
+- 旧包名 `com.xixin.apkforge.core.dex[.patch]` → `dexpatcher`：本仓已改，
+  jian_box 侧 21 个文件 37 处 import 待同步。

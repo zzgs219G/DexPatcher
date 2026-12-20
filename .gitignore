@@ -1,0 +1,18 @@
+# Gradle
+.gradle/
+build/
+!src/**/build/
+
+# IDE
+.idea/
+*.iml
+.kotlin/
+
+# 本地验证产物（kotlinc 手动编译时的输出）
+out/
+*.class
+*.jar
+
+# 系统
+.DS_Store
+Thumbs.db
