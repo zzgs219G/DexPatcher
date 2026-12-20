@@ -2,31 +2,25 @@ package dexpatcher
 
 
 /**
- * **池注入器**：往 dex 里新增池条目（字符串/类型/原型/方法），只重建索引数组。
+ * **池注入器**：往 dex 里新增池条目（字符串/类型/原型/方法），并**重排全部数据段**。
  *
- * ## 为什么这样能快
+ * ## 实际做了什么（名字有误导，别照字面理解）
  *
- * `DexPool` 慢在「重新编码一切」：8.5 万个字符串要做 MUTF-8 编码、
- * 6.1 万个方法要重新序列化、每个类都要重建对象图。实测 28.5MB 的 dex 要 8.8 秒。
- *
- * 但实际需要新增的只有 3~5 个条目。所以这里换一个做法：
+ * ⚠️ 早期版本是「只重建索引段、数据段一个字节都不动、索引追加到文件末尾」。
+ * 那个做法**已被推翻**：ART 的四条布局约束（map offset 严格递增 / 物理顺序 /
+ * 段间零填充 / 同 type 连续）无法满足，产物会被拒收。
+ * 现在（`sectionOrder` + `10a~11c`）是**全段重排**：
  *
  * ```
- * 数据段（strings 内容 / code / class_data / annotations…）→ 一个字节都不动
- * 索引段（string_ids / type_ids / proto_ids / field_ids / method_ids / class_defs）
- *                                                          → 重建，追加到文件末尾
+ * string_data / type_list / encoded_array / annotation×4 / debug_info
+ *   / code_item / class_data / 六张 id 表   → 全部重建（各自成段、按规范段序拼装）
  * ```
  *
- * **关键点：数据段不动，所以所有绝对偏移都保持有效。**
- * 只有「索引 → 索引」的引用需要重映射，那些都是 2/4 字节整数，
- * 改写整个数组是 memcpy 级的速度。
+ * 所以它**不是**「只改必须改的字节」，而是「自研版 DexPool」。
+ * 快的原因只剩「不做 dexlib2 的对象图 / 少几次中间拷贝」
+ * —— 对 30MB dex 的实测是 1.8 s 量级 vs `DexPool` 8.9 s。
  *
- * ## 索引段为什么可以搬到文件末尾
- *
- * dex 的 header 里每一段都有独立的 `offset` 字段，段与段之间不要求相邻。
- * 所以新的索引数组可以放在文件末尾，只需改 header 里的 6 个 offset。
- *
- * ## 必须保持的排序约束（ART 强制校验）
+ * ## 这些结构重排必须满足的约束（ART 强制校验）
  *
  * | 段 | 排序键 |
  * |---|---|
@@ -53,13 +47,16 @@ internal object PoolInjector {
     sealed interface Result {
         data class Ok(
             val dex: ByteArray,
+            /** 第 1 条 [MethodRefRequest] 的 method_idx（单条场景的便捷值，等于 `methodIdxs[0]`） */
             val methodIdx: Int,
+            /** 与入参 `refs` 一一对应的 method_idx */
+            val methodIdxs: List<Int> = listOf(methodIdx),
             val newStringCount: Int,
             val newTypeCount: Int,
             val note: String,
         ) : Result {
             override fun toString(): String =
-                "Ok(dex=${dex.size}B, methodIdx=$methodIdx, " +
+                "Ok(dex=${dex.size}B, methodIdxs=$methodIdxs, " +
                     "+$newStringCount strings, +$newTypeCount types)"
         }
 
@@ -84,8 +81,9 @@ internal object PoolInjector {
         /**
          * 要插到目标方法最前面的指令（16 位字）。
          *
-         * 其中 **`[methodIdxWord]` 那个字留空**，由 PoolInjector 在算出
-         * `newMethodIdx` 后填入 —— 这样「登记方法」和「插入调用」一次就能做完。
+         * 其中 **方法引用那一个字留空**（[methodIdxWords] 指出是哪些字），
+         * 由 PoolInjector 在算出「每条 invoke 各自的 method_idx」后填入 ——
+         * 这样「登记方法」和「插入调用」一次就能做完。
          *
          * 【为什么必须这样】如果拆成两次调用（先登记拿 method_idx、再插入），
          * 每次都会产出一份**完整的新 dex**。对 30MB 的 dex，
@@ -93,16 +91,53 @@ internal object PoolInjector {
          * （实测 `Failed to allocate a 29989720 byte allocation`）。
          */
         val newInsns: ShortArray,
-        /** `newInsns` 里哪个下标是 method_idx；-1 表示不含索引 */
-        val methodIdxWord: Int = 1,
+        /**
+         * `newInsns` 里哪些字是 `method_idx`，**与 [refs] 一一对应**。
+         *
+         * 【为什么是列表而不是单个下标】多条 calls 时插入 N 条 invoke 就有 N 个
+         * `method_idx` 要填；写死一个下标的话其余指令会留着占位的 0
+         * （指向池里第 0 个方法 —— 随机别的函数，dex 合法但真机必炸）。
+         *
+         * 由 [InstructionEncoder] 报出来（`Result.Ok.methodIdxWord`），而不是调用方假设：
+         * 35c 与 3rc 目前都是字 1，但那件事应该由编码器负责，调用方不该知道字序
+         * （历史上 3rc 的字序就写反过，见 `InstructionEncoder` 文件头）。
+         */
+        val methodIdxWords: List<Int>,
     )
 
+    /** 一次注入里需要登记的**全部**方法引用（`methodIdxWords[i]` 对应 `refs[i]`）。 */
+    fun addMethodRefs(
+        dexBytes: ByteArray,
+        refs: List<MethodRefRequest>,
+        insnPatch: InsnPatch? = null,
+        /** 每个阶段完成时回调一次阶段名（如 `5-types`），用于让 UI 的实时状态行动起来 */
+        onStage: ((String) -> Unit)? = null,
+    ): Result {
+        if (refs.isEmpty()) {
+            return Result.Failed("没有要登记的方法引用")
+        }
+        if (insnPatch != null && insnPatch.methodIdxWords.size != refs.size) {
+            return Result.Failed(
+                "methodIdxWords(${insnPatch.methodIdxWords.size} 个) 与 refs(${refs.size} 个) 不一一对应，" +
+                    "回填会把下标写错位置"
+            )
+        }
+        return addMethodRefsImpl(dexBytes, refs, insnPatch, onStage)
+    }
+
+    /** 单条引用 + 可选指令注入的便捷入口（等价于 `addMethodRefs(dex, listOf(ref), patch)`）。 */
     fun addMethodRef(
         dexBytes: ByteArray,
         ref: MethodRefRequest,
         insnPatch: InsnPatch? = null,
-        /** 每个阶段完成时回调一次阶段名（如 `5-types`），用于让 UI 的实时状态行动起来 */
         onStage: ((String) -> Unit)? = null,
+    ): Result = addMethodRefs(dexBytes, listOf(ref), insnPatch, onStage)
+
+    private fun addMethodRefsImpl(
+        dexBytes: ByteArray,
+        refs: List<MethodRefRequest>,
+        insnPatch: InsnPatch?,
+        onStage: ((String) -> Unit)?,
     ): Result {
         val src = DexBuffer(dexBytes)
         runCatching { validate(src) }.getOrElse {
@@ -125,16 +160,6 @@ internal object PoolInjector {
         }
 
         return try {
-            // ── 0. 幂等：这个方法已经在池里就不重复添加 ──
-            // 【为什么必须有】注入分两步：第一次登记方法（拿到 method_idx 才能编码指令），
-            // 第二次带着指令落盘。第二次若再添加一遍，`method_ids` 会出现两条相同的
-            // `(class, name, proto)`，破坏严格递增，ART 报 `Out-of-order method_ids`。
-            // 这里记下「已存在」，后面合并池时复用它而不再追加。
-            val existingMethodIdx = DexPatcher.resolveMethodIndex(
-                dexBytes, ref.owner, ref.name,
-                "(" + ref.paramTypes.joinToString("") + ")" + ref.returnType,
-            )
-
             lap("1-read-sections")
             // ── 1. 读出现有各段 ──
             val sec = Sections.read(src)
@@ -145,14 +170,15 @@ internal object PoolInjector {
                 Mutf8Codec.readOne(dexBytes, off).first
             }
 
-            // ── 3. 需要新增的字符串 ──
-            val shorty = buildShorty(ref.returnType, ref.paramTypes)
+            // ── 3. 需要新增的字符串（按 refs 汇总：N 条 call 就要 N 套） ──
             val wanted = LinkedHashSet<String>()
-            wanted += ref.owner
-            wanted += ref.name
-            wanted += shorty
-            wanted += ref.returnType
-            wanted += ref.paramTypes
+            refs.forEach { r ->
+                wanted += r.owner
+                wanted += r.name
+                wanted += buildShorty(r.returnType, r.paramTypes)
+                wanted += r.returnType
+                wanted += r.paramTypes
+            }
             val newStrings = wanted.filter { it !in oldStrings }.distinct()
             // 过滤掉空串（正常不会出现，防御性）
             val newStringsToAdd = newStrings.filter { it.isNotEmpty() }
@@ -194,7 +220,7 @@ internal object PoolInjector {
             lap("5-types")
             // ── 5. 类型：需要新增 owner 与可能的参数/返回类型 ──
             val oldTypeStrings = sec.typeDescriptorIndices.map { it }   // 旧 type[i] → 旧 string_idx
-            val typeWanted = (listOf(ref.owner) + ref.paramTypes + ref.returnType).distinct()
+            val typeWanted = refs.flatMap { listOf(it.owner) + it.paramTypes + it.returnType }.distinct()
             val oldTypeLookup = HashMap<String, Int>()   // 字符串 → 旧 type 下标
             oldTypeStrings.forEachIndexed { i, sIdx ->
                 oldTypeLookup.putIfAbsent(oldStrings[sIdx], i)
@@ -237,41 +263,61 @@ internal object PoolInjector {
             // 【为什么整体重排而不是归并】旧 proto 的 returnTypeIdx / paramTypeIdx
             // 经过 typeIndexMap 重映射后**可能不再有序**（新类型插在中间会改变下标），
             // 所以不能假设「旧序列仍然有序然后往里插」。直接全部重排最稳。
-            val newReturnTypeIdx = typeIdx(ref.returnType)
-            val newParamTypeIdx = ref.paramTypes.map { typeIdx(it) }
-            val protoExists = sec.protos.any { p ->
-                val rp = p.remap(typeIndexMap, stringIndexMap)
-                rp.returnTypeIdx == newReturnTypeIdx && rp.paramTypeIdx == newParamTypeIdx
-            }
-            val newProtoEntry = ProtoEntry(
-                shortyString = strIdx(shorty),
-                returnTypeIdx = newReturnTypeIdx,
-                paramTypeIdx = newParamTypeIdx,
-            )            // 旧条目：先重映射、再排序
+            //
+            // 【多条 ref】每条 call 有自己的签名，可能各需一个 proto。
+            // 做法：先算出全部待插入 proto 的条目，去重（同签名只插一次），
+            // 再逐个插到排序位置并同步右移 protoIndexMap —— 与单条时同一套逻辑。
             val remappedProtos = sec.protos.map { it.remap(typeIndexMap, stringIndexMap) }
             val protoIndexMap = IntArray(sec.protos.size)
             // 用「排序后的位置」反查
             val protoOrder = remappedProtos.withIndex()
                 .sortedWith { a, b -> a.value.compareTo(b.value) }
             protoOrder.forEachIndexed { newPos, old -> protoIndexMap[old.index] = newPos }
-            val mergedProtos = ArrayList<ProtoEntry>(sec.protos.size + 1)
+            val mergedProtos = ArrayList<ProtoEntry>(sec.protos.size + refs.size)
             protoOrder.forEach { mergedProtos += it.value }
-            val newProtoIdx: Int
-            if (protoExists) {
-                newProtoIdx = mergedProtos.indexOfFirst {
-                    it.returnTypeIdx == newReturnTypeIdx && it.paramTypeIdx == newParamTypeIdx
+
+            // 已存在的 proto 直接复用，不存在的新建（并记下「是本轮新增的」用于 type_list 回填）
+            data class NewProto(val entry: ProtoEntry, val idx: Int)
+            val newProtos = ArrayList<NewProto>(refs.size)
+            val newProtoIdxBySig = HashMap<String, Int>()
+            fun ensureProto(r: MethodRefRequest): Int {
+                val sig = "(" + r.paramTypes.joinToString("") + ")" + r.returnType
+                newProtoIdxBySig[sig]?.let { return it }
+                val retIdx = typeIdx(r.returnType)
+                val paramIdx = r.paramTypes.map { typeIdx(it) }
+                val existsAt = mergedProtos.indexOfFirst {
+                    it.returnTypeIdx == retIdx && it.paramTypeIdx == paramIdx
                 }
-            } else {
-                // 插入到正确排序位置
-                val pos = mergedProtos.indexOfFirst { it.compareTo(newProtoEntry) > 0 }
-                newProtoIdx = if (pos < 0) mergedProtos.size else pos
-                mergedProtos.add(newProtoIdx, newProtoEntry)
+                if (existsAt >= 0) {
+                    newProtoIdxBySig[sig] = existsAt
+                    return existsAt
+                }
+                val entry = ProtoEntry(
+                    shortyString = strIdx(buildShorty(r.returnType, r.paramTypes)),
+                    returnTypeIdx = retIdx,
+                    paramTypeIdx = paramIdx,
+                )
+                val pos = mergedProtos.indexOfFirst { it.compareTo(entry) > 0 }
+                val at = if (pos < 0) mergedProtos.size else pos
+                mergedProtos.add(at, entry)
                 // 新 proto 插在中间时，后面所有 proto 下标 +1
                 for (i in protoIndexMap.indices) {
-                    if (protoIndexMap[i] >= newProtoIdx) protoIndexMap[i]++
+                    if (protoIndexMap[i] >= at) protoIndexMap[i]++
                 }
+                // 已经算好的新 proto 下标也要跟着右移（否则后面的 ref 会拿到旧下标）
+                for (k in newProtos.indices) {
+                    if (newProtos[k].idx >= at) {
+                        newProtos[k] = NewProto(newProtos[k].entry, newProtos[k].idx + 1)
+                    }
+                }
+                for ((k, v) in newProtoIdxBySig.entries.toList()) {
+                    if (v >= at) newProtoIdxBySig[k] = v + 1
+                }
+                newProtos += NewProto(entry, at)
+                newProtoIdxBySig[sig] = at
+                return at
             }
-            if (newProtoIdx < 0) return Result.Failed("无法定位新 proto 的下标")
+            val protoIdxByRef = refs.map { ensureProto(it) }
 
             lap("7-fields")
             // ── 7. 字段：只需重映射（不新增） ──
@@ -283,38 +329,76 @@ internal object PoolInjector {
             val fieldIndexMap = IntArray(sec.fields.size)
             fieldOrder.forEachIndexed { newPos, old -> fieldIndexMap[old.index] = newPos }
 
-            // ── 8. 方法：新增一条 + 重映射 ──
-            val newMethodEntry = MethodEntry(
-                classIdx = typeIdx(ref.owner),
-                protoIdx = newProtoIdx,
-                nameString = strIdx(ref.name),
-            )
+            // ── 8. 方法：新增（0..N 条）+ 重映射 ──
+            //
+            // ⚠️ 每条 call 各自是一个 `(class, name, proto)` 三元组，都要进 method_ids。
+            // 之前只登记 `refs.first()`：多条 calls 时其余 invoke 的 method_idx
+            // 留着占位 0 → 指向池里第 0 个方法（随机别的函数），
+            // dex 结构合法、dexlib2 能读，只有真机跑才炸。
+            //
+            // ⚠️ 已在池里的**不再追加**：追加会让 method_ids 出现两条相同的
+            // 三元组，破坏严格递增，ART 报 `Out-of-order method_ids`。
             val remappedMethods = sec.methods.map {
                 it.remap(typeIndexMap, protoIndexMap, stringIndexMap)
             }
-            // ⚠️ 方法已在池里（第二次调用）时**不再追加**，只重映射。
-            // 追加会让 method_ids 出现两条相同的 (class, name, proto)，
-            // 破坏严格递增，ART 报 `Out-of-order method_ids`。
-            val needNewMethod = (existingMethodIdx == null)
-            val allMethodEntries =
-                if (needNewMethod) remappedMethods + newMethodEntry else remappedMethods
-            val methodOrder = allMethodEntries.withIndex()
-                .sortedWith { a, b -> a.value.compareTo(b.value) }
-            val methodIndexMap = IntArray(sec.methods.size)
-            var newMethodIdx = -1
-            methodOrder.forEachIndexed { newPos, old ->
-                if (old.index < sec.methods.size) {
-                    methodIndexMap[old.index] = newPos
+            // idx < sec.methods.size 的条目来自旧池；>= 的是本轮新增。
+            val allMethodEntries = ArrayList<IndexedValue<MethodEntry>>(
+                remappedMethods.size + refs.size
+            )
+            remappedMethods.forEachIndexed { i, m -> allMethodEntries += IndexedValue(i, m) }
+
+            val newMethodIdxByRef = IntArray(refs.size) { -1 }
+            // 同一个三元组在本次 refs 里出现多次时只追加一条（共用同一个 method_idx）
+            val addedEntries = ArrayList<Pair<MethodEntry, MutableList<Int>>>()
+            refs.forEachIndexed { ri, r ->
+                val candidate = MethodEntry(
+                    classIdx = typeIdx(r.owner),
+                    protoIdx = protoIdxByRef[ri],
+                    nameString = strIdx(r.name),
+                )
+                // 旧池里已有？(remapped 之后比较，因为三张表都重排过)
+                val existingAt = remappedMethods.indexOfFirst { it == candidate }
+                if (existingAt >= 0) {
+                    // 复用旧条目：它在新池里的位置稍后由 methodIndexMap 给出
+                    newMethodIdxByRef[ri] = -(existingAt + 1)   // 负值编码「复用旧下标 existingAt」
+                    return@forEachIndexed
+                }
+                val alreadyAdded = addedEntries.indexOfFirst { it.first == candidate }
+                if (alreadyAdded >= 0) {
+                    addedEntries[alreadyAdded].second += ri
                 } else {
-                    newMethodIdx = newPos
+                    addedEntries += candidate to mutableListOf(ri)
                 }
             }
-            if (needNewMethod && newMethodIdx < 0) {
-                return Result.Failed("无法定位新 method_idx")
+            // 把新增条目挂到列表尾部，下标从 sec.methods.size 起（排序后再定位）
+            addedEntries.forEachIndexed { ai, (entry, _) ->
+                allMethodEntries += IndexedValue(sec.methods.size + ai, entry)
             }
-            if (!needNewMethod) {
-                // 复用已有索引：它经重映射后的位置
-                newMethodIdx = methodIndexMap[existingMethodIdx!!]
+            val methodOrder = allMethodEntries.sortedWith { a, b -> a.value.compareTo(b.value) }
+            val methodIndexMap = IntArray(sec.methods.size)
+            // 新增条目的新下标：key 是 allMethodEntries 里的「伪下标」(sec.methods.size + ai)
+            val newEntryNewIdx = IntArray(addedEntries.size) { -1 }
+            methodOrder.forEachIndexed { newPos, old ->
+                val pseudo = old.index
+                if (pseudo < sec.methods.size) {
+                    methodIndexMap[pseudo] = newPos
+                } else {
+                    newEntryNewIdx[pseudo - sec.methods.size] = newPos
+                }
+            }
+            // 逐条 ref 算出最终 method_idx
+            for (ri in refs.indices) {
+                val v = newMethodIdxByRef[ri]
+                if (v < 0) {
+                    // 复用旧条目：取它经重映射后的位置
+                    val oldIdx = -v - 1
+                    newMethodIdxByRef[ri] = methodIndexMap[oldIdx]
+                }
+            }
+            addedEntries.forEachIndexed { ai, (_, ris) ->
+                val at = newEntryNewIdx[ai]
+                if (at < 0) return Result.Failed("无法定位新 method_idx（第 $ai 个新增引用）")
+                ris.forEach { newMethodIdxByRef[it] = at }
             }
 
             lap("9-classdefs")
@@ -446,12 +530,35 @@ internal object PoolInjector {
                 parsed.directCodeOffsets.forEach { if (it > 0) codeItemsToBuild += it.toInt() }
                 parsed.virtualCodeOffsets.forEach { if (it > 0) codeItemsToBuild += it.toInt() }
             }
+
+            // 注入点在目标方法最前面：原指令整体后移 prefixWords 个字，
+            // 而 debug_info 里的 addr 是**指令序号** —— 不平移的话行号会整体前移，
+            // 崩溃栈指到别的行上（说谎比没有更糟）。
+            // 先算出「要插几个字」，再决定哪些 debug_info 需要平移。
+            val patchCodeOffForDbg: Int = if (insnPatch != null) {
+                DexPatcher.codeHeader(
+                    dexBytes, insnPatch.classType, insnPatch.methodName, insnPatch.methodSig,
+                )?.codeOff ?: -1
+            } else -1
+            val prefixWordsForDbg = if (insnPatch != null) insnPatch.newInsns.size else 0
+            // 同一个 debug_info 被多个 code_item 共用时不能平移（会让别的那个错位），
+            // 这里统计出现次数。
+            val dbgRefCount = HashMap<Int, Int>()
+            codeItemsToBuild.forEach { co ->
+                if (co + DexFormat.CI_INSNS > dexBytes.size) return@forEach
+                val d = src.u32AsInt(co + DexFormat.CI_DEBUG_INFO_OFF, "dbg")
+                if (d != 0) dbgRefCount[d] = (dbgRefCount[d] ?: 0) + 1
+            }
+
             codeItemsToBuild.forEach { co ->
                 if (co + DexFormat.CI_INSNS > dexBytes.size) return@forEach
                 val dbgOff = src.u32AsInt(co + DexFormat.CI_DEBUG_INFO_OFF, "dbg")
                 if (dbgOff == 0) return@forEach
                 if (debugInfoCache.containsKey(dbgOff)) return@forEach
-                val bytes = DebugInfoRemapper.remap(dexBytes, dbgOff, evMaps)
+                val delta = if (co == patchCodeOffForDbg &&
+                    (dbgRefCount[dbgOff] ?: 0) == 1
+                ) prefixWordsForDbg else 0
+                val bytes = DebugInfoRemapper.remap(dexBytes, dbgOff, evMaps, delta)
                 if (bytes.isEmpty()) {
                     return Result.Failed("debug_info@$dbgOff 重写后为空，无法写入")
                 }
@@ -585,7 +692,18 @@ internal object PoolInjector {
                 } else 0
                 codeItemBuf.u16(src.u16(co + DexFormat.CI_REGISTERS_SIZE))
                 codeItemBuf.u16(src.u16(co + DexFormat.CI_INS_SIZE))
-                codeItemBuf.u16(src.u16(co + DexFormat.CI_OUTS_SIZE))
+                // ⚠️ outs_size 必须重算：它是「本方法调用别的方法时最多用掉几个
+                // 参数寄存器」的上限。原方法若 outs_size=0（没调用过带参方法），
+                // 我们插进来的 invoke-static {p0, p0} 就超了，ART 校验器拒收
+                // （`outs_size too small`）。取 max(原值, 新 prefix 的需求)：
+                // 偏大只多占几个寄存器槽，偏小才会被拒。
+                val oldOuts = src.u16(co + DexFormat.CI_OUTS_SIZE)
+                val outsSize = if (co == patchCodeOff) {
+                    maxOf(oldOuts, InstructionEncoder.requiredOuts(insnPatch!!.newInsns))
+                } else {
+                    oldOuts
+                }
+                codeItemBuf.u16(outsSize)
                 codeItemBuf.u16(triesSize)
                 codeItemBuf.u32(newDbg.toLong())
                 // 指令区：目标方法在最前面插入新指令，原指令接在后面
@@ -598,11 +716,19 @@ internal object PoolInjector {
                 val totalInsns = (prefix?.size ?: 0) + insnsSize
                 codeItemBuf.u32(totalInsns.toLong())
                 if (prefix != null) {
-                    // 指令模板里 method_idx 那一位是空的，这里填入真实下标。
-                    // 这样「登记方法」与「插入调用」在同一次池重排里完成，
-                    // 不需要为拿 method_idx 先单独产出一份 dex（那会导致 OOM）。
+                    // 指令模板里每条 invoke 的 method_idx 那一位是占位 0，
+                    // 这里按 `methodIdxWords[i] → newMethodIdxByRef[i]` 逐条填入。
+                    //
+                    // ⚠️ 之前只填一个下标（写死 1）：
+                    //   · 多条 calls → 其余 invoke 留着 0，指向池里第 0 个方法
+                    //   · 3rc → 新下标被写进「起始寄存器」字（3rc 的索引在字 2）
+                    // 两种都产出「结构合法但运行必炸」的 dex。
+                    val backfill = HashMap<Int, Int>(insnPatch!!.methodIdxWords.size * 2)
+                    insnPatch.methodIdxWords.forEachIndexed { i, w ->
+                        if (w in 0 until prefix.size) backfill[w] = newMethodIdxByRef[i]
+                    }
                     prefix.forEachIndexed { i, w ->
-                        val v = if (i == insnPatch!!.methodIdxWord) newMethodIdx else w.toInt()
+                        val v = backfill[i] ?: w.toInt()
                         codeItemBuf.u16(v and 0xFFFF)
                     }
                 }
@@ -809,29 +935,29 @@ internal object PoolInjector {
 
             // 新 proto 的参数列表：旧 dex 里没有对应的 type_list，必须新建一个
             // （参数用的是**新** type_idx）。空参数时 parametersOff 保持 0。
-            // ⚠️ 只有真的新增了 proto 才写——`protoExists` 为真时复用旧条目，
+            // ⚠️ 只有真的新增了 proto 才写——已存在的 proto 复用旧条目，
             // 多写一个没人引用的 type_list 就是孤儿项。
-            val newProtoParamsOff: Long =
-                if (protoExists || newProtoEntry.paramTypeIdx.isEmpty()) {
-                    0L
-                } else {
-                    val tl = GrowableBuffer(4 + newProtoEntry.paramTypeIdx.size * 2)
-                    tl.u32(newProtoEntry.paramTypeIdx.size.toLong())
-                    newProtoEntry.paramTypeIdx.forEach { tl.u16(it) }
-                    typeListBuf.align(4)
-                    val pos = typeListBuf.position
-                    typeListBuf.bytes(tl.toByteArray())
-                    typeListBuf.align(4)
-                    typeListCount++
-                    typeListItemOffsets += pos
-                    pos.toLong()
-                }
+            // 新增 proto 可能有多个（每条 call 一个签名）→ 建一张「proto 新下标 → type_list 段内偏移」。
+            val newProtoParamsOff = HashMap<Int, Long>(newProtos.size * 2)
+            newProtos.forEach { np ->
+                if (np.entry.paramTypeIdx.isEmpty()) return@forEach
+                val tl = GrowableBuffer(4 + np.entry.paramTypeIdx.size * 2)
+                tl.u32(np.entry.paramTypeIdx.size.toLong())
+                np.entry.paramTypeIdx.forEach { tl.u16(it) }
+                typeListBuf.align(4)
+                val pos = typeListBuf.position
+                typeListBuf.bytes(tl.toByteArray())
+                typeListBuf.align(4)
+                typeListCount++
+                typeListItemOffsets += pos
+                newProtoParamsOff[np.idx] = pos.toLong()
+            }
 
             // 有孤儿说明「写了却没人引用」——ART 会报 `Bad index for type_list.type`，
             // 但那时已经很难定位是谁多写的，所以这里提前拦。
             run {
                 val referenced = HashSet<Int>(newTypeListOffsets.values)
-                if (newProtoParamsOff > 0) referenced += newProtoParamsOff.toInt()
+                newProtoParamsOff.values.forEach { referenced += it.toInt() }
                 val orphans = typeListItemOffsets.filter { it !in referenced }
                 if (orphans.isNotEmpty()) {
                     return Result.Failed(
@@ -842,12 +968,12 @@ internal object PoolInjector {
             }
 
             run {
-                // 写入项数 = remapAll 的项数 + 新增 proto 的 type_list（若有）
-                val expected = newTypeListOffsets.size + if (newProtoParamsOff > 0) 1 else 0
+                // 写入项数 = remapAll 的项数 + 新增 proto 的 type_list（有参数的才算）
+                val expected = newTypeListOffsets.size + newProtoParamsOff.size
                 if (typeListItemOffsets.size != expected) {
                     return Result.Failed(
                         "type_list 写入项数 ${typeListItemOffsets.size} 与预期 $expected 不一致" +
-                            "（映射表 ${newTypeListOffsets.size} + 新增 ${if (newProtoParamsOff > 0) 1 else 0}）"
+                            "（映射表 ${newTypeListOffsets.size} + 新增 ${newProtoParamsOff.size}）"
                     )
                 }
                 // ⚠️ 每个项必须有**唯一**起点。起点重复说明后写的内容覆盖了前面的，
@@ -928,9 +1054,9 @@ internal object PoolInjector {
                 // `protoExists` 为真时列表里没有那个对象，`===` 永不成立，
                 // 结果新 type_list 写了却没人引用 → 产物里出现孤儿项，
                 // ART 报 `Bad index for type_list.type`。
-                val newParams: Long = if (pIdx == newProtoIdx && !protoExists) {
+                val newParams: Long = if (pIdx in newProtoParamsOff) {
                     // 新 type_list 的段内偏移 +1（0 表示没有参数）
-                    newProtoParamsOff + 1
+                    newProtoParamsOff.getValue(pIdx) + 1
                 } else if (p.parametersOff > 0) {
                     val m = newTypeListOffsets[p.parametersOff.toInt()]
                         ?: return Result.Failed(
@@ -1298,13 +1424,6 @@ internal object PoolInjector {
             val codeItemRange = codeBase until (codeBase + codeItemBuf.size)
             // 目标方法前面插了几个 16 位字（用于修正它体内原指令的位置）
             val insnPrefixWords = if (patchCodeOff >= 0) (insnPatch?.newInsns?.size ?: 0) else 0
-            runCatching {
-                val hit = insnPatches.count { it.ownerCodeOff == patchCodeOff }
-                java.io.File("/data/data/com.termux/files/home/diag-patch2.txt")
-                    .writeText("patchCodeOff=$patchCodeOff prefixWords=$insnPrefixWords " +
-                        "总patch=${insnPatches.size} 命中=$hit\n" +
-                        "前5个 ownerCodeOff=${insnPatches.take(5).map { it.ownerCodeOff }}\n")
-            }
             val shiftedPatches = ArrayList<InstructionRefRemapper.Patch>(insnPatches.size)
 
             insnPatches.forEach { patch ->
@@ -1338,13 +1457,6 @@ internal object PoolInjector {
                     )
                 }
                 shiftedPatches += patch.copy(absOffset = shifted)
-            }
-            runCatching {
-                val tgt = shiftedPatches.filter { it.ownerCodeOff == patchCodeOff }
-                    .map { "${it.kind}@${it.absOffset - codeBase}" }
-                java.io.File("/data/data/com.termux/files/home/diag-hit.txt")
-                    .writeText("codeBase=$codeBase 目标方法段内地址=${tgt}\n" +
-                        "原方法指令应为 0x206f 0x0004 0x0054 0x4007...\n")
             }
             InstructionRefRemapper.patch(
                 out,
@@ -1387,7 +1499,8 @@ internal object PoolInjector {
 
             Result.Ok(
                 dex = result,
-                methodIdx = newMethodIdx,
+                methodIdx = newMethodIdxByRef[0],
+                methodIdxs = newMethodIdxByRef.toList(),
                 newStringCount = newStringsToAdd.size,
                 newTypeCount = newTypesFinal.size,
                 note = buildString {

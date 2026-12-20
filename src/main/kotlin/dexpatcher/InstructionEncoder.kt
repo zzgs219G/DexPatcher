@@ -19,9 +19,25 @@ package dexpatcher
  *
  * 3rc（/range 形式，寄存器号 16 bit，要求一段连续区间）
  *   unit0 = op | (AA << 8)                AA = 寄存器个数（最多 255）
- *   unit1 = BBBB（起始寄存器号，u16）
- *   unit2 = method_idx（u16）
+ *   unit1 = method_idx（u16）             ← 与 35c **相同**位置
+ *   unit2 = BBBB（起始寄存器号，u16）
  * ```
+ *
+ * 【3rc 的字序别再搞反】`[u0, start_reg, method_idx]` 是**错的** —— 那是
+ * 按「寄存器在前、索引在后」的直觉写出来的，本文件第一版就是这么写的。
+ * 判据是 dexlib2 的读取实现（`DexBackedInstruction3rc`）：
+ * ```
+ * getReference()     → readUshort(instructionStart + 2)   字 1
+ * getStartRegister() → readUshort(instructionStart + 4)   字 2
+ * ```
+ * 也就是 dex 格式文档里的 `3rc { 0: op AA | 1: BBBB(method_idx) | 2: CCCC(reg) }`。
+ * 写反的后果：产物里 method_idx 变成「起始寄存器」、起始寄存器变成池下标，
+ * 结构合法、dexlib2 能读，**只有真机跑才炸**。
+ * `Format3rcLayoutTest` 用 dexlib2 的 `getStartRegister()` 权威值钉住了这一点。
+ *
+ * 顺带：正因为两种形态的 method_idx 都在字 1，回填只需要一个下标 ——
+ * 早先 `PoolInjector.InsnPatch.methodIdxWord` 默认 1 是对的，
+ * 错的是本文件把 3rc 排成了反的。
  *
  * 【为什么寄存器必须连续才能用 3rc】3rc 只记「起点 + 个数」，
  * 它隐含了 `[start, start+count)` 的连续区间。寄存器不连续时无法表达，
@@ -47,12 +63,26 @@ internal object InstructionEncoder {
         SmaliCallParser.Kind.INTERFACE -> 0x78
     }
 
+    /** 传给 [encode] 的占位值：先编码、method_idx 稍后由 PoolInjector 回填。 */
+    const val PLACEHOLDER = -1
+
+    /** 指令序列里 `method_idx` 所在的字下标（35c 与 3rc 相同）。 */
+    const val METHOD_IDX_WORD = 1
+
     sealed interface Result {
         data class Ok(
             val insns: ShortArray,
             /** 是否用了 /range 形态（用于回报 warning） */
             val usedRange: Boolean,
-        ) : Result
+        ) : Result {
+            /**
+             * `insns` 里哪个字是 `method_idx`。
+             *
+             * 35c 与 3rc **都是字 1**（见文件头：3rc 的 [u0, method_idx, start_reg]）。
+             * 这个属性存在的意义是「让调用方不必知道字序」，而不是说两种形态不同。
+             */
+            val methodIdxWord: Int get() = METHOD_IDX_WORD
+        }
 
         data class Failed(val reason: String) : Result
     }
@@ -73,7 +103,9 @@ internal object InstructionEncoder {
         registerCount: Int,
         insSize: Int,
     ): Result {
-        if (methodIdx !in 0..0xFFFF) {
+        // -1 表示「占位」：调用方（PoolInjector 路径）先编码、后回填 method_idx，
+        // 因为新方法的池下标要等池重排完成才算得出来。
+        if (methodIdx != PLACEHOLDER && methodIdx !in 0..0xFFFF) {
             return Result.Failed("method_idx 超出 u16：$methodIdx")
         }
 
@@ -103,7 +135,11 @@ internal object InstructionEncoder {
                 (phys.getOrElse(2) { 0 } shl 8) or
                 (phys.getOrElse(3) { 0 } shl 12)
             Result.Ok(
-                shortArrayOf(u0.toShort(), methodIdx.toShort(), u2.toShort()),
+                shortArrayOf(
+                    u0.toShort(),
+                    (if (methodIdx == PLACEHOLDER) 0 else methodIdx).toShort(),
+                    u2.toShort(),
+                ),
                 usedRange = false,
             )
         } else {
@@ -122,7 +158,12 @@ internal object InstructionEncoder {
             }
             val u0 = opcode3rc(call.kind) or (phys.size shl 8)
             Result.Ok(
-                shortArrayOf(u0.toShort(), start.toShort(), methodIdx.toShort()),
+                // ⚠️ 字序：字 1 是 method_idx，字 2 才是起始寄存器（与 dexlib2 的读取一致）
+                shortArrayOf(
+                    u0.toShort(),
+                    (if (methodIdx == PLACEHOLDER) 0 else methodIdx).toShort(),
+                    start.toShort(),
+                ),
                 usedRange = true,
             )
         }
@@ -150,6 +191,49 @@ internal object InstructionEncoder {
             return if (i < registerCount) i else null
         }
         return null
+    }
+
+    /**
+     * 一组指令需要的 `outs_size`（本方法调别的方法时最多用掉多少个参数寄存器）。
+     *
+     * 判据是**扫描 `invoke-*` 的寄存器个数**，取最大值：
+     * ```
+     * 0x6e invoke-virtual    0x6f invoke-super     0x70 invoke-direct
+     * 0x71 invoke-static     0x72 invoke-interface         ← 35c：个数在 A（unit0 bit12..15）
+     * 0x74 invoke-virtual/r  0x75 invoke-super/r   0x76 invoke-direct/r
+     * 0x77 invoke-static/r   0x78 invoke-interface/r       ← 3rc：个数在 AA（unit0 bit8..15）
+     * ```
+     * `0x73`/`0x79` 是未使用。
+     *
+     * 【为什么不能只看新插入的那几条】`outs_size` 是「本方法整体」的上限。
+     * 插了 `invoke-static {p0, p0}` 而原方法 `outs_size=0`，ART 校验器直接拒收
+     * （`outs_size too small`）——这是结构错误里少数**能**在装机前被发现的一类，
+     * 但不能指望它一定被发现，所以写的时候就算对。
+     *
+     * 【偏大没关系】`outs_size` 偏大只会多占几个寄存器槽；偏小才会被拒。
+     * 所以取 `max(原值, 本序列需求)`。
+     */
+    fun requiredOuts(insns: ShortArray): Int {
+        var max = 0
+        var i = 0
+        while (i < insns.size) {
+            val unit = insns[i].toInt() and 0xFFFF
+            val op = unit and 0xFF
+            when {
+                op in 0x6E..0x72 -> {
+                    val count = (unit ushr 12) and 0xF
+                    if (count > max) max = count
+                    i += 3
+                }
+                op in 0x74..0x78 -> {
+                    val count = (unit ushr 8) and 0xFF
+                    if (count > max) max = count
+                    i += 3
+                }
+                else -> i += width(unit)
+            }
+        }
+        return max
     }
 
     /** 一条指令占几个 16 位字。只需覆盖 invoke 与常见形态。 */

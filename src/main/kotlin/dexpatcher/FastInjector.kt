@@ -9,19 +9,23 @@ package dexpatcher
  * ```
  * ApkInjectPipeline
  *     └─ FastInjector.tryInject()      ← 本文件
- *           ├─ 能增量 → DexPatcher.replaceCode()      80ms
- *           └─ 不能   → 返回 NotApplicable(原因)
- *                          └─ 调用方退回 DexCallInjector.inject()  9000ms
+ *           ├─ 池注入 + 指令注入 → PoolInjector.addMethodRefs()
+ *           └─ 不适用 → 返回 NotApplicable(原因)
+ *                          └─ 调用方退回 DexCallInjector.inject()（全量）
  * ```
+ *
+ * ⚠️ 这里**不走** [DexPatcher.replaceCode]：它「原文件末尾追加新 code_item」
+ * 的做法违反 ART 的四条布局约束（map offset 递增 / 物理顺序 / 段间零填充 /
+ * 同 type 连续），产物会被拒收。已标 `@Deprecated`。
  *
  * ## 为什么是「试了再说」而不是「先判可行再选」
  *
- * 可行性有五个条件：方法存在、有方法体、无 try/catch、调用引用在池里、
- * 寄存器能编码。逐个预判要在 [DexPatcher] 之外再复制一遍判定逻辑，
+ * 可行性有五个条件：方法存在、有方法体、无 try/catch、调用引用能进池、
+ * 寄存器能编码。逐个预判要在 [PoolInjector] 之外再复制一遍判定逻辑，
  * 两处判定迟早漂移（这正是 `踩坑记录` 坑 26 的教训）。
  *
  * 所以这里只做**最外层**的粗筛（新建方法 / 替换方法体这两种模式注定不行），
- * 其余交给 [DexPatcher] 自己跑：它内部遇到不支持的情况会返回 `Failed`，
+ * 其余交给 [PoolInjector] 自己跑：它内部遇到不支持的情况会返回 `Failed`，
  * 那时带着原因退回全量——比在门面里猜准确。
  */
 object FastInjector {
@@ -51,14 +55,12 @@ object FastInjector {
     /**
      * 尝试用增量方式完成一次注入。
      *
-     * 两条路径，按顺序尝试：
+     * 走的路径是**池注入 + 指令注入**（[PoolInjector.addMethodRefs]）：
+     * 把每条 call 的目标方法登记进池（已在池里的复用下标），
+     * 同一次池重排里把 invoke 指令插到目标方法最前面。
+     * 这是本工具的核心场景——载荷类是外部类，永远不在宿主池里。
      *
-     * 1. **纯增量**：方法池里已有该引用时，只改 code_item（[DexPatcher]）。最快。
-     * 2. **池注入 + 增量**：引用不在池里时，先往池里加条目（[PoolInjector]），
-     *    再改 code_item。这是本工具的核心场景——载荷类是外部类，
-     *    永远不在宿主池里。
-     *
-     * 两者都不适用才返回 [Result.NotApplicable]，让调用方退回全量。
+     * 不适用时返回 [Result.NotApplicable]，让调用方退回全量。
      *
      * @param dexBytes 目标 dex 的原始字节
      * @param spec 与 [DexCallInjector.inject] 完全相同的规格
@@ -94,8 +96,8 @@ object FastInjector {
         // 会直接 OOM（实测 `Failed to allocate a 29989720 byte allocation`，
         // 崩在注入过程中）。
         //
-        // 做法：指令里 method_idx 那一位先留空，由 PoolInjector 在算好
-        // `newMethodIdx` 后填入（[PoolInjector.InsnPatch.methodIdxWord]）。
+        // 做法：指令里每条 invoke 的 method_idx 先写占位，由 PoolInjector 在算好
+        // 各条的 `methodIdx` 后按 [PoolInjector.InsnPatch.methodIdxWords] 逐条填入。
         // 于是全程只有**一次**池重排、一份产物。
         val warnings = mutableListOf<String>()
         if (spec.calls.isEmpty()) {
@@ -110,13 +112,19 @@ object FastInjector {
             }
         }
 
-        // 编码：method_idx 位置写 0 占位，稍后由 PoolInjector 填
+        // 编码：method_idx 位置写占位（由 PoolInjector 回填），并记下每条 invoke
+        // 的 method_idx 在指令流里的**绝对字下标**。
+        //
+        // ⚠️ 每条 invoke 各需要一个下标，且 35c 在字 1、3rc 在字 2 —— 必须由
+        // InstructionEncoder 报（`Result.Ok.methodIdxWord`），不能在这里写死。
         val encoded = mutableListOf<Short>()
+        val methodIdxWords = ArrayList<Int>(spec.calls.size)
         for (call in spec.calls) {
             when (val r = InstructionEncoder.encode(
-                call, 0, header.registersSize, header.insSize,
+                call, InstructionEncoder.PLACEHOLDER, header.registersSize, header.insSize,
             )) {
                 is InstructionEncoder.Result.Ok -> {
+                    methodIdxWords += encoded.size + r.methodIdxWord
                     encoded += r.insns.toList()
                     usedRange = usedRange || r.usedRange
                 }
@@ -140,23 +148,26 @@ object FastInjector {
         // PoolInjector 本来就要把**每个** code_item 重写一遍（debug_info_off 变了），
         // 顺手换掉目标方法的指令，不增加任何额外的段移动。
         //
-        // 代价是要多跑一遍池重排：第一次先确保新增方法进了池（才能编码出 method_idx），
-        // 第二次带上指令一起落盘。第二次池里已经有那个方法，不会重复添加。
-        // 再看一次：方法若已在 workDex 里（第一步刚注入的），
-        // addMethodRef 会走「幂等 + 只插指令」分支，不再重排池。
-        val patched = PoolInjector.addMethodRef(
+        // 一次调用做完两件事：登记全部 refs（已在池里的复用下标、不重复追加）
+        // + 把 invoke 插进目标方法。新增条目的 method_idx 在池重排后由
+        // PoolInjector 按 `methodIdxWords` 逐条回填 —— 所以**不需要**先跑一遍
+        // 拿下标再跑一遍落盘（两遍产物 + 原文件会 OOM，实测过）。
+        val patched = PoolInjector.addMethodRefs(
             dexBytes,
-            PoolInjector.MethodRefRequest(
-                owner = spec.calls.first().owner,
-                name = spec.calls.first().name,
-                paramTypes = spec.calls.first().paramTypes,
-                returnType = spec.calls.first().returnType,
-            ),
+            spec.calls.map {
+                PoolInjector.MethodRefRequest(
+                    owner = it.owner,
+                    name = it.name,
+                    paramTypes = it.paramTypes,
+                    returnType = it.returnType,
+                )
+            },
             PoolInjector.InsnPatch(
                 classType = spec.ownerType,
                 methodName = spec.methodName,
                 methodSig = spec.methodSignature,
                 newInsns = encoded.toShortArray(),
+                methodIdxWords = methodIdxWords,
             ),
             onStage = onStage,
         )

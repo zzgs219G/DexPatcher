@@ -12,6 +12,8 @@ build/
 out/
 *.class
 *.jar
+# 例外：gradle wrapper 的 jar 必须入库，否则 clone 后 ./gradlew 跑不起来
+!gradle/wrapper/gradle-wrapper.jar
 
 # 系统
 .DS_Store
