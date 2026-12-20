@@ -1,3 +1,5 @@
+import java.util.Properties
+
 // DexPatcher：dex 字节级增量编辑核心（DexPatcher / PoolInjector / FastInjector 等）。
 //
 // ── 它是什么 ──
@@ -28,7 +30,8 @@
 
 plugins {
     `java-library`
-    kotlin("jvm")
+    kotlin("jvm") version "2.5.0"
+    `maven-publish`
 }
 
 java {
@@ -54,4 +57,71 @@ sourceSets {
 dependencies {
     api("com.android.tools.smali:smali-dexlib2:3.0.10")
     testImplementation("junit:junit:4.13.2")
+}
+
+// ── 版本号与坐标：读 local-build/version.env（单一数据源）──
+// 与 xCrash 同样做法：bash 脚本也读这个文件，避免版本号散落两处。
+val releaseProps: Properties = run {
+    val f = rootProject.file("local-build/version.env")
+    require(f.isFile) { "缺少 local-build/version.env" }
+    val p = Properties()
+    f.inputStream().use { stream -> p.load(stream) }
+    p
+}
+group = releaseProps.getProperty("GROUP_ID")
+version = releaseProps.getProperty("VERSION")
+
+// ── 发布到 CNB 组织级 Maven 制品库 ──
+//
+// 制品库是公开的（匿名可读），但**写入**要令牌：CNB_TOKEN（云端由平台注入）
+// 或本地 gradle.properties 里的 cnbArtifactsGradlePassword。
+// 拿不到令牌时不在这里报错 —— 平时 `./gradlew build/test` 不该被发布配置拖累，
+// 只有真跑 publish 任务才会 401。
+tasks.register<Jar>("sourcesJar") {
+    archiveClassifier.set("sources")
+    from(sourceSets["main"].allSource)
+}
+
+publishing {
+    publications {
+        create<MavenPublication>("maven") {
+            artifactId = releaseProps.getProperty("ARTIFACT_ID")
+            from(components["java"])
+            artifact(tasks.named("sourcesJar"))
+            pom {
+                name.set("DexPatcher")
+                description.set(
+                    "dex 字节级增量编辑器：只改必须改的字节，其余原样拷贝。" +
+                        "读用 dexlib2，写自己来（DexPatcher / PoolInjector / FastInjector）。"
+                )
+                licenses {
+                    license {
+                        name.set("Apache-2.0")
+                    }
+                }
+            }
+        }
+    }
+    repositories {
+        maven {
+            name = "cnbMavenLibs"
+            url = uri("https://maven.cnb.cool/zzgs219/maven-libs/-/packages/")
+            credentials {
+                username = "cnb"
+                password = (System.getenv("CNB_TOKEN")
+                    ?: providers.gradleProperty("cnbArtifactsGradlePassword").orNull).orEmpty()
+            }
+        }
+    }
+}
+
+// 中文测试方法名 → HTML 报告文件名里带中文，而 Gradle 按 JVM 的文件名编码
+// （由 LANG 决定的 sun.jnu.encoding）写盘：容器里 LANG 为空（POSIX/ASCII）时
+// 文件名里的中文变成 ????，随后哈希报告目录报 "No such file or directory"。
+// sun.jnu.encoding 无法用 -D 覆盖（它来自 locale），故关掉 HTML 报告 ——
+// XML 结果（build/test-results/test）里方法名是 UTF-8，够 CI 看。
+tasks.withType<Test>().configureEach {
+    reports.html.required = false
+    systemProperty("file.encoding", "UTF-8")
+    jvmArgs("-Dfile.encoding=UTF-8")
 }
