@@ -103,13 +103,44 @@ publishing {
         }
     }
     repositories {
-        maven {
-            name = "cnbMavenLibs"
-            url = uri("https://maven.cnb.cool/zzgs219/maven-libs/-/packages/")
-            credentials {
-                username = "cnb"
-                password = (System.getenv("CNB_TOKEN")
-                    ?: providers.gradleProperty("cnbArtifactsGradlePassword").orNull).orEmpty()
+        // ── 两个发布目标，各自**按令牌是否存在**决定要不要加进来 ──
+        //
+        // 为什么用条件而不是都写上：`./gradlew publish` 会往**所有**已声明的仓库推。
+        // 在 CNB 上没有 GitHub 的令牌 → 推到 github 必 401；
+        // 反过来在 GitHub Actions 上没有 CNB_TOKEN → 推 cnb 必 401。
+        // 都写死会让「哪个环境都能 publish」变成「哪个环境都 publish 失败」。
+        if (providers.gradleProperty("cnbArtifactsGradlePassword").isPresent ||
+            !System.getenv("CNB_TOKEN").isNullOrBlank()
+        ) {
+            maven {
+                name = "cnbMavenLibs"
+                url = uri("https://maven.cnb.cool/zzgs219/maven-libs/-/packages/")
+                credentials {
+                    username = "cnb"
+                    password = (System.getenv("CNB_TOKEN")
+                        ?: providers.gradleProperty("cnbArtifactsGradlePassword").orNull).orEmpty()
+                }
+            }
+        }
+        // GitHub Packages（同仓库 https://github.com/zzgs219G/DexPatcher）
+        //
+        // ⚠️ 与 CNB maven-libs 的差别：**读也要认证**（匿名 GET 401）。
+        //    Maven/Gradle registry 是「仓库作用域」的，权限跟着仓库走。
+        //    在 GitHub Actions 里用 GITHUB_TOKEN（workflow 要 permissions: packages: write）；
+        //    本地/跨仓库读用 PAT classic（write:packages / read:packages）。
+        val ghToken = System.getenv("GH_PACKAGES_TOKEN")
+            ?: System.getenv("GITHUB_TOKEN")
+            ?: providers.gradleProperty("gpr.key").orNull
+        if (!ghToken.isNullOrBlank()) {
+            maven {
+                name = "githubPackages"
+                url = uri("https://maven.pkg.github.com/zzgs219G/DexPatcher")
+                credentials {
+                    username = System.getenv("GITHUB_ACTOR")
+                        ?: providers.gradleProperty("gpr.user").orNull
+                        ?: "zzgs219G"
+                    password = ghToken
+                }
             }
         }
     }

@@ -1,0 +1,132 @@
+name: 发布到 GitHub Packages
+
+# ============================================================
+#  DexPatcher · GitHub 侧流水线
+#
+#  与 CNB 侧（.cnb.yml）是**两套独立**的：
+#   - CNB  → maven.cnb.cool/zzgs219/maven-libs   （匿名可读）
+#   - GitHub → maven.pkg.github.com/zzgs219G/DexPatcher（**读也要认证**）
+#
+#  GitHub Packages 没有「先创建制品库」这一步 —— 第一次 publish 成功后，
+#  包会自动出现在仓库页右侧的 Packages 里（权限跟仓库走，仓库公开＝包公开）。
+#
+#  触发：
+#   ① 打 tag v* → 构建 + 校验 + 发布
+#   ② 手动 workflow_dispatch → 可选「只构建」或「构建 + 发布」
+#   ③ push / PR → 只构建 + 单测（不发布）
+#
+#  令牌：用 Actions 内置的 GITHUB_TOKEN（workflow 里已声明
+#        permissions: packages: write），**不需要配 secret**。
+# ============================================================
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: '是否发布到 GitHub Packages'
+        required: true
+        type: choice
+        default: 'false'
+        options:
+          - 'false'
+          - 'true'
+
+permissions:
+  contents: read
+  packages: write      # 发布到 GitHub Packages 必需（GITHUB_TOKEN 的权限上限）
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # ⚠️ 不能 true：发布进行中被后来的 push 取消 → 制品库留下半成品
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 设置 JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          # 与 build.gradle.kts 的 jvmTarget 17 对齐（CNB 侧 ci.sh 装的是 openjdk-17）
+          java-version: '17'
+
+      - name: 设置 Gradle 缓存
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: 读版本号
+        id: ver
+        run: |
+          set -euo pipefail
+          . local-build/version.env
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "坐标 $GROUP_ID:$ARTIFACT_ID:$VERSION"
+
+      - name: 编译 + 单测
+        # ⚠️ 中文测试方法名在 LANG 空的环境会写不出报告文件名（Gradle 报
+        #    "No such file or directory"）—— build.gradle.kts 里已关掉 HTML 报告，
+        #    这里再显式设 UTF-8 locale 兜一层。
+        env:
+          LANG: C.UTF-8
+          LC_ALL: C.UTF-8
+        run: ./gradlew --no-daemon clean test jar generatePomFileForMavenPublication
+
+      - name: 校验产物（jar / pom / 坐标）
+        run: |
+          set -euo pipefail
+          . local-build/version.env
+          JAR="build/libs/DexPatcher-$VERSION.jar"
+          [ -f "$JAR" ] || { echo "❌ 没产出 $JAR"; exit 1; }
+          echo "=== $JAR ($(stat -c%s "$JAR") B) ==="
+          # 不许沾 Android（本库是纯 JVM 库）
+          if unzip -Z1 "$JAR" | grep -q '^android/'; then
+            echo "❌ jar 里出现了 android/ 下的类"; exit 1
+          fi
+          # pom 依赖只该有 smali-dexlib2 + kotlin-stdlib
+          POM="build/publications/maven/pom-default.xml"
+          [ -f "$POM" ] || { echo "❌ 没产出 $POM"; exit 1; }
+          grep -q "<version>$VERSION</version>" "$POM" || { echo "❌ pom 版本号不符"; exit 1; }
+          grep -q "<groupId>$GROUP_ID</groupId>" "$POM" || { echo "❌ pom groupId 不符"; exit 1; }
+          echo "✅ 产物校验通过 ($GROUP_ID:$ARTIFACT_ID:$VERSION)"
+
+      - name: 发布到 GitHub Packages
+        # 只在三种情况发：tag 触发 / 手动选 true / （push main 不发，避免每次提交都发）
+        if: |
+          github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') ||
+          github.event_name == 'workflow_dispatch' && inputs.publish == 'true'
+        env:
+          # GITHUB_TOKEN 在 Actions 里自动注入；workflow 顶部已声明 packages: write
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_ACTOR: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          . local-build/version.env
+          echo "=== 发布 $GROUP_ID:$ARTIFACT_ID:$VERSION → GitHub Packages ==="
+          ./gradlew --no-daemon publish
+
+      - name: 发布后回读验证
+        if: |
+          github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') ||
+          github.event_name == 'workflow_dispatch' && inputs.publish == 'true'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          . local-build/version.env
+          BASE="https://maven.pkg.github.com/zzgs219G/DexPatcher/$(echo "$GROUP_ID" | tr '.' '/')/$ARTIFACT_ID"
+          # ⚠️ GitHub Packages 读也要认证（匿名 401）—— 所以这里必须带 token
+          curl -sf -H "Authorization: Bearer $GITHUB_TOKEN" "$BASE/maven-metadata.xml" | head -20
+          curl -s -o /dev/null -w "  pom  HTTP %{http_code}\n" \
+            -H "Authorization: Bearer $GITHUB_TOKEN" "$BASE/$VERSION/$ARTIFACT_ID-$VERSION.pom"
+          curl -s -o /dev/null -w "  jar  HTTP %{http_code}\n" \
+            -H "Authorization: Bearer $GITHUB_TOKEN" "$BASE/$VERSION/$ARTIFACT_ID-$VERSION.jar"
+          # 匿名必须 401（证明确实要认证，别以为是自己漏配）
+          curl -s -o /dev/null -w "  匿名 jar HTTP %{http_code}（应为 401）\n" \
+            "$BASE/$VERSION/$ARTIFACT_ID-$VERSION.jar"
