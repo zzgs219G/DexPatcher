@@ -265,8 +265,19 @@ internal object PoolInjector {
          * 它们会被加进 `string_ids`，池重排后按新下标回填。
          */
         strings: List<String> = emptyList(),
+        /**
+         * 剥掉**全部** debug_info（每个 code_item 的 `debug_info_off` 写 0，
+         * debug_info 段整段不产出）。
+         *
+         * 用途：`apktool d -r -s`（不反汇编）时 `--no-debug-info` **不生效**
+         * （实测样本 dex 仍有 887 个 debug_info，`xiApplication.onCreate` 带 502 个）。
+         * 想跟 `-r --no-debug-info` 的产物体积对齐（差 ~65KB）就在字节层剥掉。
+         *
+         * ⚠️ 只影响崩溃栈的行号/变量名（变成 `??`），不影响功能与防护。
+         */
+        stripDebugInfo: Boolean = false,
     ): Result {
-        if (refs.isEmpty()) {
+        if (refs.isEmpty() && !stripDebugInfo) {
             return Result.Failed("没有要登记的方法引用")
         }
         if (insnPatch != null) {
@@ -335,7 +346,10 @@ internal object PoolInjector {
                 }
             }
         }
-        return addMethodRefsImpl(dexBytes, refs, insnPatch, onStage, strings = strings)
+        return addMethodRefsImpl(
+            dexBytes, refs, insnPatch, onStage,
+            strings = strings, stripDebugInfo = stripDebugInfo,
+        )
     }
 
     /** 单条引用 + 可选指令注入的便捷入口（等价于 `addMethodRefs(dex, listOf(ref), patch)`）。 */
@@ -485,6 +499,7 @@ internal object PoolInjector {
         newClasses: List<NewClassRequest> = emptyList(),
         strings: List<String> = emptyList(),
         addMethods: List<AddMethodRequest> = emptyList(),
+        stripDebugInfo: Boolean = false,
     ): Result {
         val src = DexBuffer(dexBytes)
         runCatching { validate(src) }.getOrElse {
@@ -1007,7 +1022,10 @@ internal object PoolInjector {
             // 方法引用）—— 所以**不能**把它从段里删掉（那会让别的方法指向不存在的项），
             // 只能「这个 code_item 不再指向它」。别的引用者照常重写、照常有行号。
             val dropDbgTarget = insnPatch?.insertBeforeReturn != null && patchCodeOffForDbg >= 0
-
+            // 全量剥 debug_info（`stripDebugInfo`）：所有 code_item 的
+            // debug_info_off 都写 0 → debug_info 段整段不产出（也就不用重写它）。
+            // ⚠️ 必须在下面的 evMaps 循环**之前**判：剥掉的时候根本别去重写 debug_info。
+            if (!stripDebugInfo) {
             codeItemsToBuild.forEach { co ->
                 if (co + DexFormat.CI_INSNS > dexBytes.size) return@forEach
                 val dbgOff = src.u32AsInt(co + DexFormat.CI_DEBUG_INFO_OFF, "dbg")
@@ -1053,6 +1071,7 @@ internal object PoolInjector {
                     )
                 }
             }
+            }   // ← if (!stripDebugInfo) 的闭合
 
             lap("10b-3a-locate")
             // ── 10b-3a. 定位「要替换指令」的那个 code_item ──
@@ -1146,7 +1165,11 @@ internal object PoolInjector {
                 // 回填时看到 0 就跳过，那第一项永远填不进去，成为孤儿项——
                 // ART 顺序遍历 debug_info 段时整体错位，报
                 // `Bad index for debug_info_item parameter_name: 3486 >= 735`。
-                val newDbg = if (oldDbg != 0 && co == patchCodeOffForDbg && dropDbgTarget) {
+                val newDbg = if (stripDebugInfo) {
+                    // 全量剥 debug_info：所有 code_item 的 debug_info_off 写 0。
+                    // 段里也不产出任何 debug_info 项 → map 里没有 0x2003。
+                    0
+                } else if (oldDbg != 0 && co == patchCodeOffForDbg && dropDbgTarget) {
                     // insertBeforeReturn 的多点插入：这个方法的 debug_info 被丢弃
                     // （见上面 dropDbgTarget 的说明）。0 = 无 debug_info。
                     // ⚠️ 只丢**这个 code_item** 的指针，段里那份照常重写
@@ -2430,7 +2453,8 @@ internal object PoolInjector {
 
             Result.Ok(
                 dex = result,
-                methodIdx = newMethodIdxByRef[0],
+                // ⚠️ refs 可以为空（如 stripDebugInfo 只剥 debug_info 时）
+                methodIdx = newMethodIdxByRef.firstOrNull() ?: -1,
                 methodIdxs = newMethodIdxByRef.toList(),
                 newStringCount = newStringsToAdd.size,
                 newTypeCount = newTypesFinal.size,

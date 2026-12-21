@@ -119,7 +119,7 @@ dex 文件被 ART 校验，违反以下任一条**产物能被 dexlib2 读、结
 
 **`FastInjector` 的注释曾写「能增量 → DexPatcher.replaceCode」是错的**（代码走 `PoolInjector`）。
 
-### 2.1b 公开 API 一览（7 个能力，给消费方用）
+### 2.1b 公开 API 一览（8 个能力，给消费方用）
 
 | 对象 | 做什么 | 谁在用 |
 |---|---|---|
@@ -128,6 +128,7 @@ dex 文件被 ART 校验，违反以下任一条**产物能被 dexlib2 读、结
 | `MarkNative.mark` | 把方法标 native（`access_flags|=0x100`、`code_off=0`） | Dex2C（`d2cbridge`） |
 | `DexClassBuilder.addClasses` | **新建类/字段/方法**（含 `const-string` 回填） | jian_box、Dex2C |
 | `DexClassBuilder.addMethodsToClasses` | 给**已存在**的类加方法（如 `<clinit>`） | → artifact-pipeline（mark-native 用） |
+| `PoolInjector.addMethodRefs(..., stripDebugInfo=true)` | **剥掉全部 debug_info** | → artifact-pipeline（`-s` 模式 `--no-debug-info` 不生效） |
 | `DexEdit.replaceInsns` | 等长改写指令（不改长度） | （少用） |
 | `PoolInjector.InsnPatch.insertBeforeReturn` | 每个 `return-void` 前插指令 + `registers_size`+1（**支持带 try**） | → artifact-pipeline 第③层 |
 | `RegisterRenumber`（internal） | `registers_size`+1 后的寄存器重编号 | 上面那条用 |
