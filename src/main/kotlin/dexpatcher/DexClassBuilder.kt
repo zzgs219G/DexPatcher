@@ -69,7 +69,10 @@ object DexClassBuilder {
      * @param methodIdxRefs 与 `methodIdxWords` 一一对应：每个 `method_idx` 字**引用**
      *                      哪个 [refs] 条目（默认 `null` = 按顺序对应）
      */
-    data class Method(
+    // ⚠️ `@JvmOverloads` 必须留着：0.1.9 加了 `tries`（第 10 个参数）后，
+    //    Java 侧（Dex2C 的 d2cbridge、artifact-pipeline 的 ProtectBridge）用的是
+    //    **9 个位置参数**的构造器 —— 不加的话它们编译/运行直接 `NoSuchMethodError`。
+    data class Method @JvmOverloads constructor(
         val name: String,
         val paramTypes: List<String> = emptyList(),
         val returnType: String = "V",
@@ -81,6 +84,16 @@ object DexClassBuilder {
         val stringIdxWords: List<Int>? = null,
         /** 与 [stringIdxWords] 一一对应：引用 `strings` 里的第几个 */
         val stringIdxRefs: List<Int>? = null,
+        /**
+         * try/catch 块（0.1.9 新增）。
+         *
+         * 以前这里没有 → 带 try 的注入类（`LoaderInit` 20 个 try、`Guard` 4 个）
+         * 只能走 dexlib2 的 `SmaliBuilder` 单独汇编成 `classes2.dex`。
+         * 现在可以直接合进大 dex 了。
+         *
+         * ⚠️ 偏移都是**指令序号**（`insns` 的下标，单位 16 位字），不是字节。
+         */
+        val tries: List<TryBlock>? = null,
     )
 
     /** 新类里的一个字段。 */
@@ -89,6 +102,41 @@ object DexClassBuilder {
         val type: String,
         val accessFlags: Int = 0x1,
         val isStatic: Boolean = false,
+    )
+
+    /**
+     * 一个 try/catch 块（0.1.9 新增）。
+     *
+     * 对应 smali 里的：
+     * ```smali
+     * :try_start_0
+     *   ...
+     * :try_end_0
+     * .catch Ljava/lang/Exception; {:try_start_0 .. :try_end_0} :catch_0
+     * ```
+     *
+     * @param startAddr 起始**指令序号**（`insns` 的下标，单位 16 位字）
+     * @param insnCount 覆盖的指令**字**数（= end - start，按字不按条）
+     * @param handlers catch 的 (类型, 处理器地址) 列表；空 = 只有 catch_all
+     * @param catchAllAddr `catch_all` 的指令序号；null = 没有
+     */
+    data class TryBlock(
+        val startAddr: Int,
+        val insnCount: Int,
+        val handlers: List<ExceptionHandler> = emptyList(),
+        val catchAllAddr: Int? = null,
+    )
+
+    /**
+     * 一个 `catch (Type)` 条目。
+     *
+     * @param type 异常类型描述符（如 `Ljava/lang/Exception;`）。
+     *             ⚠️ 它会进 `type_ids` —— 本类的 `addClasses` 会自动登记。
+     * @param addr 处理器第一条指令的**指令序号**
+     */
+    data class ExceptionHandler(
+        val type: String,
+        val addr: Int,
     )
 
     sealed interface Result {
@@ -143,6 +191,7 @@ object DexClassBuilder {
                         methodIdxRefs = m.methodIdxRefs,
                         stringIdxWords = m.stringIdxWords,
                         stringIdxRefs = m.stringIdxRefs,
+                        tries = m.tries,
                     )
                 },
             )
@@ -202,6 +251,7 @@ object DexClassBuilder {
                     methodIdxRefs = t.method.methodIdxRefs,
                     stringIdxWords = t.method.stringIdxWords,
                     stringIdxRefs = t.method.stringIdxRefs,
+                    tries = t.method.tries,
                 ),
             )
         }

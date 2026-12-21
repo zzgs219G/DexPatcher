@@ -119,6 +119,11 @@ internal object PoolInjector {
         val stringIdxWords: List<Int>? = null,
         /** 与 [stringIdxWords] 一一对应：每个 string_idx 字引用 [strings] 的下标 */
         val stringIdxRefs: List<Int>? = null,
+        /**
+         * try/catch 块（0.1.9 新增）。偏移是**指令序号**（`insns` 的下标，按 16 位字）。
+         * 异常类型是**描述符**（如 `Ljava/lang/Exception;`），会被登记进 `type_ids`。
+         */
+        val tries: List<DexClassBuilder.TryBlock>? = null,
     )
 
     /** 新类里的一个字段。 */
@@ -571,6 +576,12 @@ internal object PoolInjector {
                     wanted += f.type
                 }
             }
+            // 新方法里 try/catch 的异常类型描述符（0.1.9）：它既是 type_ids 的
+            // 候选（见下面的 typeWanted），也得先作为字符串进池 —— 漏了就是
+            // 「字符串 Ljava/lang/Exception; 不在合并后的池里」。
+            (newClasses.flatMap { it.methods } + addMethods.map { it.method }).forEach { m ->
+                m.tries.orEmpty().forEach { t -> t.handlers.forEach { h -> wanted += h.type } }
+            }
             val newStrings = wanted.filter { it !in oldStrings }.distinct()
             // 过滤掉空串（正常不会出现，防御性）
             val newStringsToAdd = newStrings.filter { it.isNotEmpty() }
@@ -617,7 +628,11 @@ internal object PoolInjector {
                 newClasses.flatMap { c ->
                     listOf(c.className, c.superClass) + c.interfaces +
                         c.fields.map { it.type }
-                }).distinct()
+                } +
+                // 新方法里 try/catch 的异常类型（0.1.9）：也要进 type_ids
+                (newClasses.flatMap { it.methods } + addMethods.map { it.method })
+                    .flatMap { m -> m.tries.orEmpty().flatMap { t -> t.handlers.map { it.type } } }
+                ).distinct()
             val oldTypeLookup = HashMap<String, Int>()   // 字符串 → 旧 type 下标
             oldTypeStrings.forEachIndexed { i, sIdx ->
                 oldTypeLookup.putIfAbsent(oldStrings[sIdx], i)
@@ -1486,12 +1501,21 @@ internal object PoolInjector {
                 val insSize = m.paramTypes.size + if (isStatic) 0 else 1
                 val registers = maxOf(insSize, highestRegisterUsed(insns) + 1)
                 val outs = InstructionEncoder.requiredOuts(insns)
+                // try/catch（0.1.9）：异常类型是描述符 → 换成**重排后**的 type_idx
+                val trySpecs = m.tries.orEmpty().map { t ->
+                    CodeItemBuilder.TrySpec(
+                        startAddr = t.startAddr,
+                        insnCount = t.insnCount,
+                        handlers = t.handlers.map { h -> typeIdx(h.type) to h.addr },
+                        catchAllAddr = t.catchAllAddr,
+                    )
+                }
                 codeItemBuf.align(4)
                 val rel = codeItemBuf.position
                 newMethodCodeRel["$ownerClass->${m.name}(" +
                     m.paramTypes.joinToString("") + ")${m.returnType}"] = rel
                 codeItemBuf.bytes(
-                    CodeItemBuilder.build(registers, insSize, outs, insns, 0L)
+                    CodeItemBuilder.build(registers, insSize, outs, insns, 0L, trySpecs)
                 )
                 codeItemBuf.align(4)
                 return null

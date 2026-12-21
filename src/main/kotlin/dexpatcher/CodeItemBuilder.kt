@@ -30,6 +30,26 @@ package dexpatcher
 internal object CodeItemBuilder {
 
     /**
+     * 一个 try/catch 块（**已解析成池下标**的形态）。
+     *
+     * 为什么不在这个类里直接用 `DexClassBuilder.TryBlock`（字符串类型）：
+     * 这里的偏移必须是「`insns` 的下标」、类型必须是「**重排后**的 type_idx」——
+     * 由 [PoolInjector] 在 `typeIndexMap` 算完之后转换。传字符串进来，
+     * 这个类就得自己查池（它没有池）。
+     *
+     * @param startAddr 起始指令序号（16 位字下标）
+     * @param insnCount 覆盖的字数（`end - start`，按字不按条）
+     * @param handlers (type_idx, handler 指令序号) 列表
+     * @param catchAllAddr catch_all 的指令序号；null = 没有
+     */
+    data class TrySpec(
+        val startAddr: Int,
+        val insnCount: Int,
+        val handlers: List<Pair<Int, Int>> = emptyList(),
+        val catchAllAddr: Int? = null,
+    )
+
+    /**
      * 构建一个不含 try/catch、不含 debug info 的 code_item 字节。
      *
      * @param registersSize 寄存器总数
@@ -45,6 +65,10 @@ internal object CodeItemBuilder {
      * @param debugInfoOff 原方法的 `debug_info_off`。**必须原样保留**：
      *        写成 0 会丢掉行号与局部变量表，崩溃栈里的行号全变成 `??`，
      *        而且 debug_info 段里会多出一个没人引用的孤儿项。
+     * @param tries try/catch 块（0.1.9 新增；空 = `tries_size = 0`）。
+     *        ⚠️ 这里的 `startAddr` / `insnCount` / handler 的 `addr` 都是
+     *        **`insns` 的下标**（单位：16 位字）—— 调用方必须保证它们落在
+     *        `insns` 范围内，本方法会校验。
      */
     fun build(
         registersSize: Int,
@@ -52,21 +76,91 @@ internal object CodeItemBuilder {
         outsSize: Int,
         insns: ShortArray,
         debugInfoOff: Long = 0L,
+        tries: List<TrySpec> = emptyList(),
     ): ByteArray {
         require(registersSize in 0..0xFFFF) { "registers_size 越界：$registersSize" }
         require(insSize in 0..registersSize) { "ins_size($insSize) 不能大于 registers_size($registersSize)" }
         require(outsSize in 0..0xFFFF) { "outs_size 越界：$outsSize" }
         require(insns.size <= 0x7FFFFFFF) { "insns 过长：${insns.size}" }
+        require(tries.size <= 0xFFFF) { "tries_size 越界：${tries.size}" }
+        tries.forEach { t ->
+            require(t.startAddr >= 0 && t.insnCount > 0 &&
+                t.startAddr + t.insnCount <= insns.size) {
+                "try 区间越界：${t.startAddr}..${t.startAddr + t.insnCount}（insns=${insns.size}）"
+            }
+            require(t.handlers.isNotEmpty() || t.catchAllAddr != null) {
+                "try 块必须至少有一个 catch 或 catch_all"
+            }
+            // ⚠️ try_item 的 handler_off 是 **u16**（dex 规范），超了只能拒绝
+            t.handlers.forEach { h ->
+                require(h.second >= 0 && h.second < insns.size) {
+                    "catch handler addr ${h.second} 越界（insns=${insns.size}）"
+                }
+                require(h.first >= 0) { "catch 类型的 type_idx 为负：${h.first}" }
+            }
+            t.catchAllAddr?.let { a ->
+                require(a >= 0 && a < insns.size) {
+                    "catch_all addr $a 越界（insns=${insns.size}）"
+                }
+            }
+        }
 
-        val out = GrowableBuffer(DexFormat.CODE_ITEM_HEADER + insns.size * 2 + 8)
+        val out = GrowableBuffer(DexFormat.CODE_ITEM_HEADER + insns.size * 2 + 8 + tries.size * 8)
         out.u16(registersSize)
         out.u16(insSize)
         out.u16(outsSize)
-        out.u16(0)                 // tries_size = 0（带 try 的方法由调用方拒绝）
+        out.u16(tries.size)
         out.u32(debugInfoOff)      // debug_info_off：保留原值
         out.u32(insns.size.toLong())  // insns_size 单位是 16 位字
         insns.forEach { out.u16(it.toInt() and 0xFFFF) }
+        if (tries.isNotEmpty()) {
+            // ⚠️ `tries` 必须 **4 字节对齐**：指令区长度是奇数个字时补 2 字节。
+            //    不补的表现：ART 读到的 start_addr 整体错位，
+            //    报 `Bad try_item` 或干脆把 try 指到别的指令上。
+            if ((insns.size and 1) != 0) out.u16(0)
+            val (handlerBytes, handlerOffs) = encodeHandlers(tries)
+            tries.forEachIndexed { i, t ->
+                out.u32(t.startAddr.toLong())
+                out.u16(t.insnCount)
+                require(handlerOffs[i] <= 0xFFFF) { "handler_off 超出 u16：${handlerOffs[i]}" }
+                out.u16(handlerOffs[i])
+            }
+            out.bytes(handlerBytes)
+        }
         return out.toByteArray()
+    }
+
+    /**
+     * 编 `encoded_catch_handler_list`（含开头的 uleb128 个数）。
+     *
+     * @return (字节, 每个 try 块的 `handler_off`)
+     *
+     * ⚠️ `handler_off` 是相对 **list 起点**（含那个 uleb128 计数字段）的字节偏移
+     * —— 不是相对第一个 handler。写成「相对 handler 数据起点」会让
+     * jadx 报 `Catch handler not found by byte offset: 6`（`TryBlockRemapper` 里
+     * 记过同一个坑）。
+     */
+    private fun encodeHandlers(
+        tries: List<TrySpec>,
+    ): Pair<ByteArray, IntArray> {
+        val sink = ByteSink(tries.size * 8 + 8)
+        sink.uleb128(tries.size.toLong())
+        val offs = IntArray(tries.size)
+        tries.forEachIndexed { i, t ->
+            offs[i] = sink.size
+            // sleb128 的符号位表示「有没有 catch_all」：
+            //   正数 = 只有 |size| 个 typed handler
+            //   ≤0   = |size| 个 typed handler + 一个 catch_all_addr
+            val pairs = t.handlers.size
+            val signed = if (t.catchAllAddr != null) -pairs else pairs
+            sink.sleb128(signed.toLong())
+            t.handlers.forEach { h ->
+                sink.uleb128(h.first.toLong())
+                sink.uleb128(h.second.toLong())
+            }
+            t.catchAllAddr?.let { sink.uleb128(it.toLong()) }
+        }
+        return sink.toByteArray() to offs
     }
 
     /**

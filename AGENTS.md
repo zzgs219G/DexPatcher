@@ -128,14 +128,17 @@ dex 文件被 ART 校验，违反以下任一条**产物能被 dexlib2 读、结
 | `MarkNative.mark` | 把方法标 native（`access_flags|=0x100`、`code_off=0`） | Dex2C（`d2cbridge`） |
 | `DexClassBuilder.addClasses` | **新建类/字段/方法**（含 `const-string` 回填） | jian_box、Dex2C |
 | `DexClassBuilder.addMethodsToClasses` | 给**已存在**的类加方法（如 `<clinit>`） | → artifact-pipeline（mark-native 用） |
+| `DexClassBuilder.Method(tries=...)` | **新方法带 try/catch**（0.1.9） | → artifact-pipeline（注入类可合进大 dex） |
 | `PoolInjector.addMethodRefs(..., stripDebugInfo=true)` | **剥掉全部 debug_info** | → artifact-pipeline（`-s` 模式 `--no-debug-info` 不生效） |
 | `DexEdit.replaceInsns` | 等长改写指令（不改长度） | （少用） |
 | `PoolInjector.InsnPatch.insertBeforeReturn` | 每个 `return-void` 前插指令 + `registers_size`+1（**支持带 try**） | → artifact-pipeline 第③层 |
 | `RegisterRenumber`（internal） | `registers_size`+1 后的寄存器重编号 | 上面那条用 |
 
-⚠️ `DexClassBuilder` **不支持 tries**（`CodeItemBuilder` 硬编码 `tries_size=0`）。
-带 try 的注入类（Guard/LoaderInit 都有）走「dexlib2 `SmaliBuilder` 单独汇编成
-`classes2.dex`」的路 —— 实测可行（待办 §1.3）。
+✅ **0.1.9 起 `DexClassBuilder` 支持 tries**（`Method.tries: List<TryBlock>`）。
+默认路径**仍然**把注入类写进 `classesN+1`（这是标准做法）；合进大 dex 是
+「空间足够时」的优化。带 try 的注入类（Guard/LoaderInit）现在两条路都行。
+⚠️ `Method` 的 `@JvmOverloads` 不能删 —— Java 侧（Dex2C 的 d2cbridge、
+artifact-pipeline 的 ProtectBridge）用的是 9 个位置参数的构造器。
 改注释前先 grep 实际调用。
 
 ### 2.2 已知的陷阱（都是踩过的，别再犯）
@@ -155,6 +158,10 @@ dex 文件被 ART 校验，违反以下任一条**产物能被 dexlib2 读、结
 | `debug_info` 多点插入 | `insertBeforeReturn` 是**多点**插入（各点平移量不同）→ 无法用单一 delta 平移 → 丢掉该 code_item 的 `debug_info_off`（写 0）。⚠️ 别去删段 —— 真实 dex 里 debug_info **高度共用**（17/33/22 个方法引用同一份） |
 | return-void 扫描 | 必须**按指令边界**解码，不能按 word 扫低字节 `0x0e`：`const/16 v0, 0xe` 的字面量字就是 `0x000e` |
 | `insertBeforeReturn` 的新寄存器 | 必须**给那个新寄存器赋值**（`newInsns` 头插 `move-object vN, p0`）—— 不赋值就是未初始化 → ART verifier 报 `has type Undefined`。这两个字段**可以同时给**（0.1.7 起；原先互斥 → 第③层在真实 dex 上没法用） |
+| 新方法的 try 异常类型 | 描述符要**同时**进字符串池（`wanted`）与 `type_ids`（`typeWanted`）——只进后者会报「字符串 Ljava/lang/Exception; 不在合并后的池里」。handler 的 `type_idx` 还得换成**重排后**的下标（`typeIdx(h.type)`） |
+| `tries` 的 4 字节对齐 | 指令区**奇数个字**时要补 2 字节再放 `try_item`。不补：ART 读到的 start_addr 整体错位（实测 `expected:<0> but was:<131072>`） |
+| `handler_off` 基准 | 相对 **`encoded_catch_handler_list` 起点**（含那个 uleb128 计数），不是相对第一个 handler。写错 → jadx 报 `Catch handler not found by byte offset: 6` |
+| `data class` 加字段 | 会换掉 Java 侧的构造器签名 → 消费方 `NoSuchMethodError`。必须 `@JvmOverloads`（0.1.9 的 `Method.tries` 就是这么处理的） |
 | `-s` 模式没有 `--no-debug-info` | `apktool d -r -s` 不反汇编 → 不解 dex → `--no-debug-info` 没机会做。实测样本仍有 887 个 debug_info |
 
 ---
